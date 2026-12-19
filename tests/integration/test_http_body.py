@@ -34,9 +34,8 @@ def assert_error(resp, status: int, code: str) -> None:
 
 
 def assert_accepted(resp) -> None:
-    # The temporary T07 route echoes the parsed body; T11 replaces it with 201.
+    # The temporary route echoes the validated batch with 200; T11 replaces it with 201.
     assert resp.status_code == 200, resp.text
-    assert resp.json() == {"received": PAYLOAD}
 
 
 def json_of_size(size: int) -> bytes:
@@ -147,11 +146,13 @@ def test_chunked_body_without_content_length_is_413():
 
 
 def test_body_of_exactly_limit_is_not_413():
-    """TC-081c: the limit is inclusive."""
-    body = json_of_size(MAX_BODY_BYTES)
+    """TC-081c: a valid batch of exactly 1 MiB is accepted (the limit is inclusive)."""
+    item = dict(PAYLOAD["payments"][0], description="d" * 900)
+    body = json.dumps(dict(PAYLOAD, payments=[item] * 1000)).encode()
+    assert len(body) < MAX_BODY_BYTES
+    body += b" " * (MAX_BODY_BYTES - len(body))  # trailing whitespace is valid JSON
     assert len(body) == MAX_BODY_BYTES
-    resp = post(body, JSON)
-    assert resp.status_code == 200
+    assert_accepted(post(body, JSON))
 
 
 def test_oversized_body_is_not_read_whole():
@@ -207,5 +208,5 @@ def test_utf8_non_ascii_is_accepted():
 
 @pytest.mark.parametrize("body", [b"[]", b'"s"', b"1", b"null"])
 def test_valid_non_object_json_passes_body_stage(body):
-    # TC-062 is decided later by the schema (T08): not a 400 here.
-    assert post(body, JSON).status_code == 200
+    # Valid JSON passes this stage; TC-062 is then rejected by the schema (422), not 400.
+    assert_error(post(body, JSON), 422, "validation_error")
