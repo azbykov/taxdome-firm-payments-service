@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from sqlalchemy import Connection, Engine, insert, select, text, update
 from sqlalchemy.exc import DBAPIError
 
+from app.db import classify
 from app.errors import AmountOutOfRange, InsufficientFunds, SelfPayment, UnknownFirm
 from app.money import INT_MAX
 from app.schemas import Batch
@@ -30,8 +31,6 @@ def _no_fault(step: str, conn: Connection) -> None:
 
 
 fault_hook: FaultHook = _no_fault
-
-NUMERIC_VALUE_OUT_OF_RANGE = "22003"  # SQLSTATE of "integer out of range"
 
 
 @dataclass(frozen=True)
@@ -85,10 +84,11 @@ def process_batch(
             # The transaction body is done; leaving the block issues COMMIT.
             # T15 uses this point to tell a failed COMMIT from a failure before it.
     except DBAPIError as exc:
-        # Already rolled back. "integer out of range" from the database is a safety
-        # net behind the checks in code (Q-DB-2): report it as amount_out_of_range.
-        if getattr(exc.orig, "sqlstate", None) == NUMERIC_VALUE_OUT_OF_RANGE:
-            raise AmountOutOfRange() from exc
+        # Already rolled back. lock_timeout / statement_timeout -> 503 without a
+        # retry; "integer out of range" -> amount_out_of_range (app.db.classify).
+        domain_error = classify(exc)
+        if domain_error is not None:
+            raise domain_error from exc
         raise
 
 
