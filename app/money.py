@@ -1,0 +1,1 @@
+"""amount string -> integer cents."""
