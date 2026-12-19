@@ -1,13 +1,19 @@
-"""T08 over HTTP: 422 validation_error with field paths (test-cases section 4). No database."""
+"""T08 over HTTP: 422 validation_error with field paths (test-cases section 4)."""
 
 import json
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app.main import create_app
+from sqlalchemy import text
 
-client = TestClient(create_app())
+client: TestClient
+
+
+@pytest.fixture(autouse=True)
+def _bind_client(client):  # noqa: F811 - the conftest fixture bound to the test database
+    """The helpers below use a module-level client; bind it to the seeded test database."""
+    globals()["client"] = client
 P = "3f1c9a2e-7b4d-4c1e-9a55-2d8e6f0b7c41"
 L = "8b2e4c71-0d3a-4f6e-b1c9-5a7d2e9f4c10"
 
@@ -35,7 +41,7 @@ def test_1001_payments_is_422():
 
 def test_1000_payments_pass_validation():
     """TC-080a."""
-    assert post({"payer_firm_uuid": P, "payments": [payment("0.01")] * 1000}).status_code == 200
+    assert post({"payer_firm_uuid": P, "payments": [payment("0.01")] * 1000}).status_code == 201
 
 
 @pytest.mark.parametrize("body", [[], "s", 1, None])
@@ -63,12 +69,11 @@ def test_bad_uuid_is_422(uuid):
     assert_422(post({"payer_firm_uuid": P, "payments": [payment(payee=uuid)]}))
 
 
-def test_uppercase_uuids_are_normalised():
+def test_uppercase_uuids_are_normalised(clean_db):
     """TC-086."""
     resp = post({"payer_firm_uuid": P.upper(), "payments": [payment(payee=L.upper())]})
-    assert resp.status_code == 200
-    assert resp.json()["received"]["payer_firm_uuid"] == P
-    assert resp.json()["received"]["payments"][0]["payee_firm_uuid"] == L
+    assert resp.status_code == 201
+    assert stored_payments(clean_db) == [(1, 2, 100, "x")]
 
 
 def test_extra_fields_are_422():
@@ -79,14 +84,15 @@ def test_extra_fields_are_422():
     assert error["details"] == [{"field": "payments[0].note", "code": "extra_forbidden"}]
 
 
-def test_empty_description_passes():
-    """TC-076."""
-    assert post({"payer_firm_uuid": P, "payments": [payment(description="")]}).status_code == 200
+def test_empty_description_passes(clean_db):
+    """TC-076: stored as an empty string, not NULL."""
+    assert post({"payer_firm_uuid": P, "payments": [payment(description="")]}).status_code == 201
+    assert stored_payments(clean_db)[0][3] == ""
 
 
 def test_description_limits():
     """TC-077, TC-077a, TC-077b."""
-    assert post({"payer_firm_uuid": P, "payments": [payment(description="ж" * 1000)]}).status_code == 200
+    assert post({"payer_firm_uuid": P, "payments": [payment(description="ж" * 1000)]}).status_code == 201
     assert_422(post({"payer_firm_uuid": P, "payments": [payment(description="ж" * 1001)]}))
     assert_422(post({"payer_firm_uuid": P, "payments": [payment(description="a\u0000b")]}))
 
@@ -104,15 +110,15 @@ def test_amount_out_of_range_is_422():
     assert_422(post({"payer_firm_uuid": P, "payments": [payment("1" * 1000)]}), "amount_out_of_range")
 
 
-def test_duplicate_json_keys_last_wins():
+def test_duplicate_json_keys_last_wins(clean_db):
     """TC-079: duplicate keys are resolved by json.loads, the last value wins."""
     raw = (
         '{"payer_firm_uuid": "%s", "payments": [{"amount": "abc", "amount": "2",'
         ' "payee_firm_uuid": "%s", "description": "x"}]}' % (P, L)
     )
     resp = client.post("/bulk_payments", content=raw, headers={"content-type": "application/json"})
-    assert resp.status_code == 200
-    assert resp.json()["received"]["payments"][0]["amount_cents"] == 200
+    assert resp.status_code == 201
+    assert stored_payments(clean_db)[0][2] == 200
 
 
 def test_body_errors_still_come_first():
@@ -120,3 +126,11 @@ def test_body_errors_still_come_first():
     body = json.dumps({"payments": []}).encode()
     assert client.post("/bulk_payments", content=body).status_code == 415
     assert client.post("/bulk_payments", content=b"{", headers={"content-type": "application/json"}).status_code == 400
+
+
+def stored_payments(engine) -> list[tuple]:
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text("SELECT payer_firm_id, payee_firm_id, amount_cents, description FROM payments ORDER BY id")
+        )
+        return [tuple(r) for r in rows]

@@ -5,13 +5,19 @@ import json
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import text
 from starlette.requests import Request
 
 from app.body import MAX_BODY_BYTES, read_body
 from app.errors import PayloadTooLarge
-from app.main import create_app
 
-client = TestClient(create_app())
+client: TestClient
+
+
+@pytest.fixture(autouse=True)
+def _bind_client(client):  # noqa: F811 - the conftest fixture bound to the test database
+    """The helpers below use a module-level client; bind it to the seeded test database."""
+    globals()["client"] = client
 
 PAYLOAD = {
     "payer_firm_uuid": "3f1c9a2e-7b4d-4c1e-9a55-2d8e6f0b7c41",
@@ -34,8 +40,8 @@ def assert_error(resp, status: int, code: str) -> None:
 
 
 def assert_accepted(resp) -> None:
-    # The temporary route echoes the validated batch with 200; T11 replaces it with 201.
-    assert resp.status_code == 200, resp.text
+    assert resp.status_code == 201, resp.text
+    assert resp.content == b""
 
 
 def json_of_size(size: int) -> bytes:
@@ -199,14 +205,22 @@ def test_invalid_json_is_400(body):
     assert_error(post(body, JSON), 400, "invalid_json")
 
 
-def test_utf8_non_ascii_is_accepted():
+def test_utf8_non_ascii_is_accepted(clean_db):
     payload = dict(PAYLOAD, payments=[dict(PAYLOAD["payments"][0], description="Налоги «2026» 日本")])
     resp = post(json.dumps(payload, ensure_ascii=False).encode("utf-8"), JSON)
-    assert resp.status_code == 200
-    assert resp.json()["received"]["payments"][0]["description"] == "Налоги «2026» 日本"
+    assert_accepted(resp)
+    assert stored_payments(clean_db)[0][3] == "Налоги «2026» 日本"
 
 
 @pytest.mark.parametrize("body", [b"[]", b'"s"', b"1", b"null"])
 def test_valid_non_object_json_passes_body_stage(body):
     # Valid JSON passes this stage; TC-062 is then rejected by the schema (422), not 400.
     assert_error(post(body, JSON), 422, "validation_error")
+
+
+def stored_payments(engine) -> list[tuple]:
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text("SELECT payer_firm_id, payee_firm_id, amount_cents, description FROM payments ORDER BY id")
+        )
+        return [tuple(r) for r in rows]

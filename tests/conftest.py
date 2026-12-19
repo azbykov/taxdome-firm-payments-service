@@ -49,3 +49,13 @@ def clean_db(engine: Engine) -> Engine:
         if SEED_FILE.exists():
             conn.exec_driver_sql(SEED_FILE.read_text())
     return engine
+
+
+@pytest.fixture
+def client(clean_db: Engine):
+    """HTTP client for an app bound to the clean, seeded test database."""
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    return TestClient(create_app(engine=clean_db), raise_server_exceptions=False)
