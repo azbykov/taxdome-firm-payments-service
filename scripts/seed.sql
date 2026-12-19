@@ -1,0 +1,19 @@
+-- Demo data from the task PDF (page 4).
+-- Adds only the demo firms that are missing; existing firms, balances and
+-- payments are kept. To start from scratch, run reset.sql first (make reset).
+
+INSERT INTO firms (id, name, balance_cents, uuid)
+VALUES (1, 'Pinecrest CPA Group', 5000000, '3f1c9a2e-7b4d-4c1e-9a55-2d8e6f0b7c41'),
+       (2, 'Lopez Bookkeeping',     50000, '8b2e4c71-0d3a-4f6e-b1c9-5a7d2e9f4c10'),
+       (3, 'Nair Tax Services',    200000, 'e5f18b3c-2a9d-4c07-8e6b-1d4a7f9c3b25')
+ON CONFLICT DO NOTHING;
+
+-- Explicit ids do not advance the identity sequence: move it past max(id),
+-- but never back (ids already handed out stay used).
+SELECT setval(
+    pg_get_serial_sequence('firms', 'id'),
+    GREATEST(
+        (SELECT max(id) FROM firms),
+        pg_sequence_last_value(pg_get_serial_sequence('firms', 'id')::regclass)
+    )
+);

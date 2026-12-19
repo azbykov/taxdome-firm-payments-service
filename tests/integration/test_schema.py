@@ -142,5 +142,6 @@ def test_snapshot_reads_schema(clean_db: Engine, two_firms):
         insert_payment(conn, payer, payee, amount=5)
     with clean_db.connect() as conn:
         snap = take_snapshot(conn)
-    assert snap.balances == {payer: 0, payee: 0}
+    # The seed's firms are there too; check only the firms this test created.
+    assert {payer: snap.balances[payer], payee: snap.balances[payee]} == {payer: 0, payee: 0}
     assert snap.payments == (Payment(1, payer, payee, 5),)
