@@ -10,6 +10,7 @@ from app.errors import AmountOutOfRange, DomainError, LockTimeout, StatementTime
 LOCK_NOT_AVAILABLE = "55P03"  # lock_timeout expired
 QUERY_CANCELED = "57014"  # statement_timeout expired
 NUMERIC_VALUE_OUT_OF_RANGE = "22003"  # "integer out of range"
+DEADLOCK_DETECTED = "40P01"  # retried by app.service.process_batch
 
 _DOMAIN_ERRORS: dict[str, type[DomainError]] = {
     LOCK_NOT_AVAILABLE: LockTimeout,  # 503, not retried

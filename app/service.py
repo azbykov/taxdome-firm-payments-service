@@ -4,17 +4,25 @@ prepare_batch is stage 6 of architecture §5: checks that need no database.
 It is an early rejection only; balances are checked again under the row locks.
 
 process_batch is stage 7 (architecture §7): one attempt is one transaction.
-Retries on deadlock (T14) and the COMMIT outcome (T15) come later.
+It is retried on deadlock only; the COMMIT outcome (T15) comes later.
 """
 
+import random
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
 from sqlalchemy import Connection, Engine, insert, select, text, update
 from sqlalchemy.exc import DBAPIError
 
-from app.db import classify
-from app.errors import AmountOutOfRange, InsufficientFunds, SelfPayment, UnknownFirm
+from app.db import DEADLOCK_DETECTED, classify, sqlstate
+from app.errors import (
+    AmountOutOfRange,
+    DeadlockRetriesExhausted,
+    InsufficientFunds,
+    SelfPayment,
+    UnknownFirm,
+)
 from app.money import INT_MAX
 from app.schemas import Batch
 from app.tables import firms, payments
@@ -31,6 +39,11 @@ def _no_fault(step: str, conn: Connection) -> None:
 
 
 fault_hook: FaultHook = _no_fault
+
+MAX_ATTEMPTS = 4  # 1 + 3 retries, on deadlock only
+RETRY_DELAY_MIN_S = 0.050
+RETRY_DELAY_MAX_S = 0.100
+sleep = time.sleep  # replaced in tests
 
 
 @dataclass(frozen=True)
@@ -70,26 +83,48 @@ def process_batch(
     *,
     lock_timeout_ms: int = 2000,
     statement_timeout_ms: int = 5000,
-) -> None:
-    """Apply the whole batch in one transaction, or nothing.
+    max_attempts: int = MAX_ATTEMPTS,
+) -> int:
+    """Apply the whole batch in one transaction, or nothing. Returns the number of attempts.
 
-    Any exception inside engine.begin() rolls the transaction back; the caller
-    sees the exception (UnknownFirm, InsufficientFunds, AmountOutOfRange, or a
-    database error). The batch is committed only when the block exits normally.
+    One attempt is one transaction. Only a deadlock (40P01) is retried: the failed
+    transaction is rolled back and its connection returned to the pool, then after
+    a 50-100 ms pause the whole batch runs again in a new transaction, which reads
+    the balances afresh. At most `max_attempts` attempts (1 + 3 retries), then
+    DeadlockRetriesExhausted (503). Everything else is raised at once:
+    UnknownFirm / InsufficientFunds / AmountOutOfRange (422), LockTimeout /
+    StatementTimeout (503), or the original error (500).
     """
-    try:
-        with engine.begin() as conn:  # BEGIN ... COMMIT, or ROLLBACK on exception
-            _set_timeouts(conn, lock_timeout_ms, statement_timeout_ms)
-            _apply(conn, prepared)
-            # The transaction body is done; leaving the block issues COMMIT.
-            # T15 uses this point to tell a failed COMMIT from a failure before it.
-    except DBAPIError as exc:
-        # Already rolled back. lock_timeout / statement_timeout -> 503 without a
-        # retry; "integer out of range" -> amount_out_of_range (app.db.classify).
-        domain_error = classify(exc)
-        if domain_error is not None:
-            raise domain_error from exc
-        raise
+    for attempt in range(1, max_attempts + 1):
+        try:
+            _attempt(engine, prepared, lock_timeout_ms, statement_timeout_ms)
+            return attempt
+        except DBAPIError as exc:
+            # The engine.begin() block has exited: ROLLBACK is done and the
+            # connection is back in the pool, so the pause below holds no connection.
+            if sqlstate(exc) != DEADLOCK_DETECTED:
+                domain_error = classify(exc)
+                if domain_error is not None:
+                    raise domain_error from exc
+                raise
+            if attempt == max_attempts:
+                raise DeadlockRetriesExhausted() from exc
+            sleep(retry_delay())
+    raise AssertionError("unreachable")  # max_attempts >= 1
+
+
+def retry_delay() -> float:
+    """Pause before a retry after a deadlock, in seconds (50-100 ms, A-9)."""
+    return random.uniform(RETRY_DELAY_MIN_S, RETRY_DELAY_MAX_S)
+
+
+def _attempt(engine: Engine, prepared: PreparedBatch, lock_timeout_ms: int, statement_timeout_ms: int) -> None:
+    """One transaction: BEGIN ... COMMIT, or ROLLBACK when anything inside raises."""
+    with engine.begin() as conn:
+        _set_timeouts(conn, lock_timeout_ms, statement_timeout_ms)
+        _apply(conn, prepared)
+        # The transaction body is done; leaving the block issues COMMIT.
+        # T15 uses this point to tell a failed COMMIT from a failure before it.
 
 
 def _set_timeouts(conn: Connection, lock_timeout_ms: int, statement_timeout_ms: int) -> None:

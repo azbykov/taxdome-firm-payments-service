@@ -25,5 +25,6 @@ def bulk_payments(request: Request, data: Any = Depends(read_json)) -> Response:
         prepared,
         lock_timeout_ms=settings.db_lock_timeout_ms,
         statement_timeout_ms=settings.db_statement_timeout_ms,
+        max_attempts=settings.db_max_attempts,
     )
     return Response(status_code=201)

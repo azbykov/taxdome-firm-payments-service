@@ -13,6 +13,7 @@ class Settings:
     db_max_overflow: int = 5
     db_lock_timeout_ms: int = 2000
     db_statement_timeout_ms: int = 5000
+    db_max_attempts: int = 4
 
 
 def load_settings() -> Settings:
@@ -22,4 +23,5 @@ def load_settings() -> Settings:
         db_max_overflow=int(os.environ.get("DB_MAX_OVERFLOW", "5")),
         db_lock_timeout_ms=int(os.environ.get("DB_LOCK_TIMEOUT_MS", "2000")),
         db_statement_timeout_ms=int(os.environ.get("DB_STATEMENT_TIMEOUT_MS", "5000")),
+        db_max_attempts=int(os.environ.get("DB_MAX_ATTEMPTS", "4")),
     )
