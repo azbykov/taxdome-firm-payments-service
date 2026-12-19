@@ -2,13 +2,19 @@
 
 prepare_batch is stage 6 of architecture §5: checks that need no database.
 It is an early rejection only; balances are checked again under the row locks.
+
+process_batch is stage 7 (architecture §7): one attempt is one transaction.
+Retries on deadlock (T14) and the COMMIT outcome (T15) come later.
 """
 
 from dataclasses import dataclass
 
-from app.errors import AmountOutOfRange, SelfPayment
+from sqlalchemy import Connection, Engine, insert, select, text, update
+
+from app.errors import AmountOutOfRange, InsufficientFunds, SelfPayment, UnknownFirm
 from app.money import INT_MAX
 from app.schemas import Batch
+from app.tables import firms, payments
 
 
 @dataclass(frozen=True)
@@ -40,3 +46,79 @@ def prepare_batch(batch: Batch) -> PreparedBatch:
         credits=credits,
         firm_uuids=frozenset({batch.payer_firm_uuid, *credits}),
     )
+
+
+def process_batch(
+    engine: Engine,
+    prepared: PreparedBatch,
+    *,
+    lock_timeout_ms: int = 2000,
+    statement_timeout_ms: int = 5000,
+) -> None:
+    """Apply the whole batch in one transaction, or nothing.
+
+    Any exception inside engine.begin() rolls the transaction back; the caller
+    sees the exception (UnknownFirm, InsufficientFunds, AmountOutOfRange, or a
+    database error). The batch is committed only when the block exits normally.
+    """
+    with engine.begin() as conn:  # BEGIN ... COMMIT, or ROLLBACK on exception
+        _set_timeouts(conn, lock_timeout_ms, statement_timeout_ms)
+        _apply(conn, prepared)
+        # The transaction body is done; leaving the block issues COMMIT.
+        # T15 uses this point to tell a failed COMMIT from a failure before it.
+
+
+def _set_timeouts(conn: Connection, lock_timeout_ms: int, statement_timeout_ms: int) -> None:
+    # SET does not take bind parameters; int() keeps the values literal integers.
+    conn.execute(text(f"SET LOCAL lock_timeout = '{int(lock_timeout_ms)}ms'"))
+    conn.execute(text(f"SET LOCAL statement_timeout = '{int(statement_timeout_ms)}ms'"))
+
+
+def _apply(conn: Connection, prepared: PreparedBatch) -> None:
+    batch = prepared.batch
+
+    # One statement locks the payer and every payee, in ascending id order.
+    # The same global order in every transaction rules out lock cycles.
+    rows = conn.execute(
+        select(firms.c.id, firms.c.uuid, firms.c.balance_cents)
+        .where(firms.c.uuid.in_(sorted(prepared.firm_uuids)))
+        .order_by(firms.c.id)
+        .with_for_update()
+    ).all()
+    by_uuid = {row.uuid: row for row in rows}
+
+    # Checks on values read under the locks (7.3-7.5), in this order.
+    if by_uuid.keys() != prepared.firm_uuids:
+        raise UnknownFirm()
+    payer = by_uuid[batch.payer_firm_uuid]
+    if payer.balance_cents < prepared.total_cents:
+        raise InsufficientFunds()
+    for payee_uuid, credit in prepared.credits.items():
+        if by_uuid[payee_uuid].balance_cents + credit > INT_MAX:
+            raise AmountOutOfRange()
+
+    # Writes (7.6-7.8): payments, then the payer, then payees by ascending id.
+    conn.execute(
+        insert(payments),
+        [
+            {
+                "payer_firm_id": payer.id,
+                "payee_firm_id": by_uuid[p.payee_firm_uuid].id,
+                "amount_cents": p.amount_cents,
+                "description": p.description,
+            }
+            for p in batch.payments
+        ],
+    )
+    conn.execute(
+        update(firms)
+        .where(firms.c.id == payer.id)
+        .values(balance_cents=firms.c.balance_cents - prepared.total_cents)
+    )
+    credits_by_id = {by_uuid[uuid].id: credit for uuid, credit in prepared.credits.items()}
+    for payee_id in sorted(credits_by_id):
+        conn.execute(
+            update(firms)
+            .where(firms.c.id == payee_id)
+            .values(balance_cents=firms.c.balance_cents + credits_by_id[payee_id])
+        )
