@@ -7,14 +7,31 @@ process_batch is stage 7 (architecture §7): one attempt is one transaction.
 Retries on deadlock (T14) and the COMMIT outcome (T15) come later.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from sqlalchemy import Connection, Engine, insert, select, text, update
+from sqlalchemy.exc import DBAPIError
 
 from app.errors import AmountOutOfRange, InsufficientFunds, SelfPayment, UnknownFirm
 from app.money import INT_MAX
 from app.schemas import Batch
 from app.tables import firms, payments
+
+
+# Fault injection point for tests (T12): called before each write step with the step
+# name and the transaction's connection. Steps: "insert_payments", "debit_payer",
+# "credit_payee_1", "credit_payee_2", ... (payees in ascending id order). No-op in production.
+FaultHook = Callable[[str, Connection], None]
+
+
+def _no_fault(step: str, conn: Connection) -> None:
+    pass
+
+
+fault_hook: FaultHook = _no_fault
+
+NUMERIC_VALUE_OUT_OF_RANGE = "22003"  # SQLSTATE of "integer out of range"
 
 
 @dataclass(frozen=True)
@@ -61,11 +78,18 @@ def process_batch(
     sees the exception (UnknownFirm, InsufficientFunds, AmountOutOfRange, or a
     database error). The batch is committed only when the block exits normally.
     """
-    with engine.begin() as conn:  # BEGIN ... COMMIT, or ROLLBACK on exception
-        _set_timeouts(conn, lock_timeout_ms, statement_timeout_ms)
-        _apply(conn, prepared)
-        # The transaction body is done; leaving the block issues COMMIT.
-        # T15 uses this point to tell a failed COMMIT from a failure before it.
+    try:
+        with engine.begin() as conn:  # BEGIN ... COMMIT, or ROLLBACK on exception
+            _set_timeouts(conn, lock_timeout_ms, statement_timeout_ms)
+            _apply(conn, prepared)
+            # The transaction body is done; leaving the block issues COMMIT.
+            # T15 uses this point to tell a failed COMMIT from a failure before it.
+    except DBAPIError as exc:
+        # Already rolled back. "integer out of range" from the database is a safety
+        # net behind the checks in code (Q-DB-2): report it as amount_out_of_range.
+        if getattr(exc.orig, "sqlstate", None) == NUMERIC_VALUE_OUT_OF_RANGE:
+            raise AmountOutOfRange() from exc
+        raise
 
 
 def _set_timeouts(conn: Connection, lock_timeout_ms: int, statement_timeout_ms: int) -> None:
@@ -98,6 +122,7 @@ def _apply(conn: Connection, prepared: PreparedBatch) -> None:
             raise AmountOutOfRange()
 
     # Writes (7.6-7.8): payments, then the payer, then payees by ascending id.
+    fault_hook("insert_payments", conn)
     conn.execute(
         insert(payments),
         [
@@ -110,13 +135,15 @@ def _apply(conn: Connection, prepared: PreparedBatch) -> None:
             for p in batch.payments
         ],
     )
+    fault_hook("debit_payer", conn)
     conn.execute(
         update(firms)
         .where(firms.c.id == payer.id)
         .values(balance_cents=firms.c.balance_cents - prepared.total_cents)
     )
     credits_by_id = {by_uuid[uuid].id: credit for uuid, credit in prepared.credits.items()}
-    for payee_id in sorted(credits_by_id):
+    for n, payee_id in enumerate(sorted(credits_by_id), start=1):
+        fault_hook(f"credit_payee_{n}", conn)
         conn.execute(
             update(firms)
             .where(firms.c.id == payee_id)
