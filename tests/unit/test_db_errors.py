@@ -30,3 +30,38 @@ def test_known_states(state, expected, status):
 def test_other_states_are_not_classified(state):
     # 40P01 (deadlock) is handled by the retry loop (T14); the rest end as 500.
     assert classify(db_error(state)) is None
+
+
+# --- connection errors (T15) -------------------------------------------------------
+
+from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError  # noqa: E402
+
+from app.db import is_connection_error  # noqa: E402
+from app.errors import DatabaseUnavailable  # noqa: E402
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OperationalError("x", {}, FakeDriverError(None)),  # refused / lost socket, no SQLSTATE
+        InterfaceError("x", {}, FakeDriverError(None)),
+        OperationalError("x", {}, FakeDriverError("57P01")),  # admin_shutdown
+        OperationalError("x", {}, FakeDriverError("08006")),  # connection_failure
+        DBAPIError("x", {}, FakeDriverError("XX000"), connection_invalidated=True),
+    ],
+)
+def test_connection_errors(error):
+    assert is_connection_error(error)
+    assert isinstance(classify(error), DatabaseUnavailable)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OperationalError("x", {}, FakeDriverError("40P01")),  # deadlock
+        IntegrityError("x", {}, FakeDriverError(None)),  # not a connection problem
+        DBAPIError("x", {}, FakeDriverError("23514")),
+    ],
+)
+def test_not_connection_errors(error):
+    assert not is_connection_error(error)

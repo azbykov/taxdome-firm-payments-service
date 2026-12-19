@@ -4,7 +4,7 @@ prepare_batch is stage 6 of architecture §5: checks that need no database.
 It is an early rejection only; balances are checked again under the row locks.
 
 process_batch is stage 7 (architecture §7): one attempt is one transaction.
-It is retried on deadlock only; the COMMIT outcome (T15) comes later.
+It is retried on deadlock only; a failed COMMIT is never retried.
 """
 
 import random
@@ -18,6 +18,7 @@ from sqlalchemy.exc import DBAPIError
 from app.db import DEADLOCK_DETECTED, classify, sqlstate
 from app.errors import (
     AmountOutOfRange,
+    CommitOutcomeUnknown,
     DeadlockRetriesExhausted,
     InsufficientFunds,
     SelfPayment,
@@ -93,7 +94,8 @@ def process_batch(
     the balances afresh. At most `max_attempts` attempts (1 + 3 retries), then
     DeadlockRetriesExhausted (503). Everything else is raised at once:
     UnknownFirm / InsufficientFunds / AmountOutOfRange (422), LockTimeout /
-    StatementTimeout (503), or the original error (500).
+    StatementTimeout / DatabaseUnavailable (503), CommitOutcomeUnknown (500),
+    or the original error (500).
     """
     for attempt in range(1, max_attempts + 1):
         try:
@@ -119,12 +121,23 @@ def retry_delay() -> float:
 
 
 def _attempt(engine: Engine, prepared: PreparedBatch, lock_timeout_ms: int, statement_timeout_ms: int) -> None:
-    """One transaction: BEGIN ... COMMIT, or ROLLBACK when anything inside raises."""
-    with engine.begin() as conn:
-        _set_timeouts(conn, lock_timeout_ms, statement_timeout_ms)
-        _apply(conn, prepared)
-        # The transaction body is done; leaving the block issues COMMIT.
-        # T15 uses this point to tell a failed COMMIT from a failure before it.
+    """One transaction: BEGIN ... COMMIT, or ROLLBACK when anything inside raises.
+
+    A failure before body_done leaves the batch certainly not committed. A failure
+    after it happened during COMMIT: the batch may or may not have been applied,
+    so it is reported as CommitOutcomeUnknown (500) and never retried, because a
+    retry could debit the payer twice (there is no idempotency key, BL-1).
+    """
+    body_done = False
+    try:
+        with engine.begin() as conn:
+            _set_timeouts(conn, lock_timeout_ms, statement_timeout_ms)
+            _apply(conn, prepared)
+            body_done = True  # leaving the block now issues COMMIT
+    except Exception as exc:
+        if body_done:
+            raise CommitOutcomeUnknown() from exc
+        raise
 
 
 def _set_timeouts(conn: Connection, lock_timeout_ms: int, statement_timeout_ms: int) -> None:
