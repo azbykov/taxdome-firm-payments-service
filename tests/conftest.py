@@ -1,43 +1,51 @@
-"""Shared fixtures: a test database engine and a clean, seeded database per test."""
+"""Shared fixtures.
 
-import os
+The session gets its own disposable database (created here, dropped at the end),
+migrated with Alembic. Per-test cleanup touches only that database.
+"""
+
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from sqlalchemy import Engine, make_url, text
+from sqlalchemy import URL, Engine, text
 
 from app.config import Settings
 from app.db import make_engine
-from app.tables import metadata
+from tests import dbutil
 
-DEFAULT_TEST_DATABASE_URL = "postgresql+psycopg://app:app@localhost:55432/payments_test"
 SEED_FILE = Path(__file__).resolve().parent.parent / "scripts" / "seed.sql"
 
 
 @pytest.fixture(scope="session")
-def engine() -> Iterator[Engine]:
-    url = os.environ.get("TEST_DATABASE_URL", DEFAULT_TEST_DATABASE_URL)
-    # The clean_db fixture drops the whole schema: never point it at a real database.
-    if not (make_url(url).database or "").endswith("_test"):
-        pytest.exit(f"TEST_DATABASE_URL must name a *_test database, got {url!r}")
-    eng = make_engine(Settings(database_url=url))
+def db_url() -> Iterator[URL]:
+    url = dbutil.create_disposable_db()
     try:
-        with eng.connect() as conn:
-            conn.execute(text("SELECT 1"))
-    except Exception as exc:
-        pytest.exit(f"Test database is unreachable ({exc}). Run `make db-up` first.")
+        dbutil.upgrade(url)
+        yield url
+    finally:
+        dbutil.drop_disposable_db(url)
+
+
+@pytest.fixture(scope="session")
+def engine(db_url: URL) -> Iterator[Engine]:
+    eng = make_engine(Settings(database_url=db_url.render_as_string(hide_password=False)))
     yield eng
     eng.dispose()
 
 
 @pytest.fixture
 def clean_db(engine: Engine) -> Engine:
-    """Recreate the schema from app.tables.metadata and load scripts/seed.sql (if present)."""
+    """Empty every application table and load scripts/seed.sql (if present)."""
     with engine.begin() as conn:
-        conn.execute(text("DROP SCHEMA public CASCADE"))
-        conn.execute(text("CREATE SCHEMA public"))
-        metadata.create_all(conn)
+        tables = conn.execute(
+            text(
+                "SELECT string_agg(format('%I', tablename), ', ') FROM pg_tables "
+                "WHERE schemaname = 'public' AND tablename <> 'alembic_version'"
+            )
+        ).scalar_one()
+        if tables:
+            conn.execute(text(f"TRUNCATE {tables} RESTART IDENTITY CASCADE"))
         if SEED_FILE.exists():
             conn.exec_driver_sql(SEED_FILE.read_text())
     return engine
