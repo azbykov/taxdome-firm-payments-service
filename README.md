@@ -100,13 +100,14 @@ tests go red. None of those changes is committed.
 
 ### At a glance
 
-```mermaid
-flowchart LR
-    C[Client] --> N[nginx<br/>round robin]
-    N --> A1[app1]
-    N --> A2[app2]
-    A1 --> DB[(PostgreSQL)]
-    A2 --> DB
+```
+                           +--------+
+                      +--->|  app1  |----+
++--------+    +-------+-+  +--------+    |    +------------+
+| Client |--->|  nginx  |                +--->| PostgreSQL |
++--------+    |  round  |  +--------+    |    +------------+
+              |  robin  |->|  app2  |----+
+              +---------+  +--------+
 ```
 
 How one batch is applied, on whichever instance gets it:
