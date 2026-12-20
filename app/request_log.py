@@ -1,0 +1,82 @@
+"""One structured JSON log line per request (architecture §12).
+
+Fields: HTTP status, error code, payer uuid, number of payments, total in cents,
+time spent in database transactions, number of transaction attempts, and the
+whole request duration. The request body and descriptions are never logged.
+"""
+
+import json
+import logging
+import sys
+import time
+from dataclasses import asdict, dataclass
+
+from starlette.requests import Request
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+logger = logging.getLogger("app.requests")
+
+
+@dataclass
+class RequestLog:
+    method: str = ""
+    path: str = ""
+    status: int | None = None
+    code: str | None = None  # error code; None on success
+    payer_firm_uuid: str | None = None
+    payments: int | None = None
+    total_cents: int | None = None
+    attempts: int | None = None
+    transaction_ms: float | None = None
+    duration_ms: float | None = None
+
+
+def current(request: Request) -> RequestLog | None:
+    """The log record of this request, if the middleware is installed."""
+    return getattr(request.state, "request_log", None)
+
+
+def record_error(request: Request, code: str) -> None:
+    log = current(request)
+    if log is not None:
+        log.code = code
+
+
+class RequestLogMiddleware:
+    """Pure ASGI middleware: writes the line after the response, also when the app raises."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        log = RequestLog(method=scope["method"], path=scope["path"])
+        scope.setdefault("state", {})["request_log"] = log  # read back as request.state.request_log
+        started = time.perf_counter()
+
+        async def send_with_status(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                log.status = message["status"]
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_status)
+        except Exception:
+            # Unhandled: the server error handler outside this middleware answers 500.
+            log.status, log.code = 500, log.code or "internal_error"
+            raise
+        finally:
+            log.duration_ms = round((time.perf_counter() - started) * 1000, 1)
+            logger.info(json.dumps(asdict(log), ensure_ascii=False))
+
+
+def configure_logging() -> None:
+    """Print request lines as they are (one JSON object per line) to stdout, once."""
+    if not logger.handlers:
+        handler = logging.StreamHandler(sys.stdout)
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        logger.addHandler(handler)
+    logger.setLevel(logging.INFO)

@@ -47,6 +47,14 @@ RETRY_DELAY_MAX_S = 0.100
 sleep = time.sleep  # replaced in tests
 
 
+@dataclass
+class BatchStats:
+    """Filled in by process_batch, also when it raises (for the request log)."""
+
+    attempts: int = 0
+    transaction_ms: float = 0.0  # time inside transactions, pauses excluded
+
+
 @dataclass(frozen=True)
 class PreparedBatch:
     batch: Batch
@@ -85,6 +93,7 @@ def process_batch(
     lock_timeout_ms: int = 2000,
     statement_timeout_ms: int = 5000,
     max_attempts: int = MAX_ATTEMPTS,
+    stats: BatchStats | None = None,
 ) -> int:
     """Apply the whole batch in one transaction, or nothing. Returns the number of attempts.
 
@@ -97,22 +106,33 @@ def process_batch(
     StatementTimeout / DatabaseUnavailable (503), CommitOutcomeUnknown (500),
     or the original error (500).
     """
+    stats = stats if stats is not None else BatchStats()
     for attempt in range(1, max_attempts + 1):
+        stats.attempts = attempt
+        started = time.perf_counter()
         try:
             _attempt(engine, prepared, lock_timeout_ms, statement_timeout_ms)
             return attempt
         except DBAPIError as exc:
-            # The engine.begin() block has exited: ROLLBACK is done and the
-            # connection is back in the pool, so the pause below holds no connection.
-            if sqlstate(exc) != DEADLOCK_DETECTED:
-                domain_error = classify(exc)
-                if domain_error is not None:
-                    raise domain_error from exc
-                raise
-            if attempt == max_attempts:
-                raise DeadlockRetriesExhausted() from exc
-            sleep(retry_delay())
+            error = exc
+        finally:
+            stats.transaction_ms += _ms_since(started)  # pauses are not counted
+
+        # The engine.begin() block has exited: ROLLBACK is done and the
+        # connection is back in the pool, so the pause below holds no connection.
+        if sqlstate(error) != DEADLOCK_DETECTED:
+            domain_error = classify(error)
+            if domain_error is not None:
+                raise domain_error from error
+            raise error
+        if attempt == max_attempts:
+            raise DeadlockRetriesExhausted() from error
+        sleep(retry_delay())
     raise AssertionError("unreachable")  # max_attempts >= 1
+
+
+def _ms_since(started: float) -> float:
+    return round((time.perf_counter() - started) * 1000, 1)
 
 
 def retry_delay() -> float:

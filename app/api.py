@@ -5,8 +5,9 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request, Response
 
 from app.body import read_json
+from app.request_log import current
 from app.schemas import validate_batch
-from app.service import prepare_batch, process_batch
+from app.service import BatchStats, prepare_batch, process_batch
 
 router = APIRouter()
 
@@ -19,12 +20,24 @@ def bulk_payments(request: Request, data: Any = Depends(read_json)) -> Response:
     work does not stall the event loop.
     """
     settings = request.app.state.settings
-    prepared = prepare_batch(validate_batch(data))
-    process_batch(
-        request.app.state.engine,
-        prepared,
-        lock_timeout_ms=settings.db_lock_timeout_ms,
-        statement_timeout_ms=settings.db_statement_timeout_ms,
-        max_attempts=settings.db_max_attempts,
-    )
+    log = current(request)
+    batch = validate_batch(data)
+    if log is not None:
+        log.payer_firm_uuid, log.payments = batch.payer_firm_uuid, len(batch.payments)
+    prepared = prepare_batch(batch)
+    stats = BatchStats()
+    if log is not None:
+        log.total_cents = prepared.total_cents
+    try:
+        process_batch(
+            request.app.state.engine,
+            prepared,
+            lock_timeout_ms=settings.db_lock_timeout_ms,
+            statement_timeout_ms=settings.db_statement_timeout_ms,
+            max_attempts=settings.db_max_attempts,
+            stats=stats,
+        )
+    finally:
+        if log is not None:
+            log.attempts, log.transaction_ms = stats.attempts, stats.transaction_ms
     return Response(status_code=201)

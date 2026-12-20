@@ -7,6 +7,7 @@ from app.api import router
 from app.config import Settings, load_settings
 from app.db import make_engine
 from app.errors import install_error_handlers
+from app.request_log import RequestLogMiddleware, configure_logging
 
 
 def create_app(settings: Settings | None = None, engine: Engine | None = None) -> FastAPI:
@@ -16,6 +17,8 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
     # create_engine does not connect; the first request opens the first connection.
     app.state.engine = engine if engine is not None else make_engine(settings)
     install_error_handlers(app)
+    app.add_middleware(RequestLogMiddleware)
+    configure_logging()
     app.include_router(router)
     return app
 

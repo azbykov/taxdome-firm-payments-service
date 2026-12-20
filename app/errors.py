@@ -14,6 +14,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
+from app.request_log import record_error
+
 logger = logging.getLogger(__name__)
 
 Detail = dict[str, str]  # {"field": "payments[1].amount", "code": "..."}
@@ -140,6 +142,7 @@ def validation_details(errors: Sequence[dict[str, Any]]) -> list[Detail]:
 
 def _domain_error_handler(request: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, DomainError)
+    record_error(request, exc.code)
     if exc.http_status >= 500:
         logger.error("request failed: %s", exc.code, exc_info=exc)
     return JSONResponse(error_body(exc.code, exc.message, exc.details), status_code=exc.http_status)
@@ -147,6 +150,7 @@ def _domain_error_handler(request: Request, exc: Exception) -> JSONResponse:
 
 def _validation_error_handler(request: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, (RequestValidationError, ValidationError))
+    record_error(request, ValidationFailed.code)
     details = validation_details(exc.errors())
     return JSONResponse(
         error_body(ValidationFailed.code, ValidationFailed.message, details), status_code=422

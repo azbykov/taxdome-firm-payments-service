@@ -31,6 +31,9 @@ def make_engine(settings: Settings) -> Engine:
         pool_size=settings.db_pool_size,
         max_overflow=settings.db_max_overflow,
         pool_pre_ping=True,
+        # Database errors are logged with their traceback; keep bound values
+        # (descriptions, uuids, amounts) out of their messages.
+        hide_parameters=True,
     )
 
 
