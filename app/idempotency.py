@@ -1,13 +1,17 @@
 """Optional Idempotency-Key header (BL-1, docs/idempotency.md).
 
 parse_idempotency_key is stage 1a of architecture §5: it runs after the
-Content-Type check and before the body is read.
+Content-Type check and before the body is read. fingerprint is stage 6a: it
+runs on a batch that has passed every check that needs no database.
 """
 
+import hashlib
+import json
 import re
 from collections.abc import Sequence
 
 from app.errors import InvalidIdempotencyKey
+from app.schemas import Batch
 
 MAX_KEY_LENGTH = 255
 
@@ -33,3 +37,28 @@ def parse_idempotency_key(values: Sequence[str]) -> str | None:
     if not _KEY_RE.fullmatch(value):
         raise InvalidIdempotencyKey()
     return value
+
+
+# Part of the hashed text: changing the rules below means a new version, and then
+# old and new fingerprints simply never match.
+FINGERPRINT_VERSION = 1
+
+
+def fingerprint(batch: Batch) -> bytes:
+    """SHA-256 (32 bytes) of the canonical form of a validated batch (§2, Q-IDEM-4).
+
+    Compared: the payer, then every payment in request order as
+    (payee, cents, description). UUIDs are already lower case and amounts are
+    cents, so "300" and "300.00" give the same fingerprint; the order and the
+    number of payments matter; descriptions are taken as they are, without
+    Unicode normalisation. JSON formatting of the request plays no part.
+    The canonical text is JSON, so no description can pass for a field boundary.
+    """
+    canonical = {
+        "v": FINGERPRINT_VERSION,
+        "payer": batch.payer_firm_uuid,
+        "payments": [[p.payee_firm_uuid, p.amount_cents, p.description] for p in batch.payments],
+    }
+    # Lone surrogates never get here: validation rejects them (string_unicode).
+    text = json.dumps(canonical, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).digest()
