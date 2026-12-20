@@ -1,0 +1,311 @@
+# Архитектура сервиса пакетных платежей
+
+> Опирается на [`Spec.md`](Spec.md) (требования), [`clarification.md`](clarification.md) (решения и открытые вопросы) и [`test-cases.md`](test-cases.md). Отложенное — [`backlog.md`](backlog.md).
+> Статус: синхронизировано 2026-12-19 после решений A‑1…A‑9 и R‑1…R‑3 ([`plan.md`](plan.md)). ✅ — подтверждено Alex. Открытых архитектурных вопросов нет.
+
+---
+
+## 1. Стек ✅
+
+| Слой | Выбор | Зачем |
+|---|---|---|
+| Язык | Python 3 (актуальная стабильная версия, фиксируется в `pyproject.toml`) | Разрешён заданием (стр. 2) |
+| HTTP‑фреймворк | FastAPI, **синхронные** обработчики (`def`) ✅ | Распространённый; FastAPI выполняет `def`‑обработчики в пуле потоков |
+| ASGI‑сервер | Uvicorn | Стандартный сервер для FastAPI |
+| Валидация | Pydantic v2 (идёт с FastAPI), `extra="forbid"`, строгие типы | Схема запроса; лишние поля и `amount` числом → 422 |
+| Доступ к БД | **SQLAlchemy Core** ✅: `MetaData`, `Table`, выражения `select` / `insert` / `update`; **без ORM** | Явный SQL, явная транзакция, `with_for_update()` |
+| Драйвер | **psycopg 3** ✅ (`postgresql+psycopg://`) | Основной драйвер PostgreSQL для SQLAlchemy 2; SQLSTATE в исключениях |
+| Транзакция | **одна `engine.begin()` на пакет** ✅ | COMMIT при выходе из блока, ROLLBACK при исключении |
+| СУБД | PostgreSQL ✅ | Задание: «PostgreSQL, MySQL or a similar relational database» (стр. 2) |
+| Миграции | Alembic (поверх того же `MetaData`) | Схема и ограничения; сид из PDF (стр. 4) |
+| Тесты | pytest, FastAPI `TestClient` / httpx | Юнит, интеграционные с реальной PostgreSQL, конкурентные |
+| Окружение | ✅ Docker Compose — **предпосылка основного сценария**: postgres, migrate, app ×2, nginx (Q‑ENV‑2/3) | Показать «multiple load-balanced instances» (стр. 2) |
+
+Точные версии библиотек фиксируются lock‑файлом на этапе реализации.
+
+Почему синхронно: проще транзакции и обработка ошибок, код легко ревьюить. Масштабирование — инстансами; узкое место — блокировки строк в БД, а не пул потоков.
+
+---
+
+## 2. Схема развёртывания
+
+```
+             клиент / тесты
+                   │  HTTP
+                   ▼
+            ┌─────────────┐
+            │    nginx    │  round-robin
+            └──────┬──────┘
+          ┌────────┴────────┐
+          ▼                 ▼
+   ┌────────────┐    ┌────────────┐
+   │  app #1    │    │  app #2    │   FastAPI + Uvicorn, без состояния
+   │ pool 10+5  │    │ pool 10+5  │   Engine SQLAlchemy Core
+   └─────┬──────┘    └─────┬──────┘
+         └────────┬────────┘
+                  ▼
+           ┌─────────────┐
+           │ PostgreSQL  │  единственный источник истины,
+           └─────────────┘  блокировки строк firms
+```
+
+- Инстансы не хранят состояния и не координируются между собой: вся синхронизация — в PostgreSQL (NFR‑1).
+- Сервис `migrate` (одноразовый контейнер) прогоняет `alembic upgrade head` и сид до старта приложений.
+- Лимит тела проверяет **приложение** (§5). В nginx `client_max_body_size` ставится с запасом (например, 2m), чтобы ответ 413 всегда приходил от приложения в едином формате.
+
+---
+
+## 3. Структура проекта
+
+```
+.
+├── app/
+│   ├── main.py            # создание FastAPI, роутер, обработчики ошибок
+│   ├── api.py             # эндпоинт POST /bulk_payments
+│   ├── body.py            # проверка Content-Type, чтение тела с лимитом 1 МиБ, json.loads
+│   ├── schemas.py         # Pydantic-модель запроса
+│   ├── money.py           # amount → центы (fullmatch, ASCII [0-9]), лимиты INTEGER
+│   ├── service.py         # проведение пакета: engine.begin(), блокировки, повторы
+│   ├── db.py              # Engine, пул, таймауты, классификация ошибок psycopg
+│   ├── tables.py          # MetaData + Table("firms"), Table("payments")
+│   ├── errors.py          # доменные исключения → HTTP-коды и коды причин
+│   └── config.py          # настройки из переменных окружения
+├── migrations/            # Alembic: схема + ограничения + индексы
+├── scripts/seed.sql       # три фирмы из PDF (стр. 4)
+├── tests/
+│   ├── unit/              # money, валидация, агрегация, классификация ошибок
+│   ├── integration/       # эндпоинт + реальная PostgreSQL, инъекции сбоев
+│   └── concurrency/       # параллельные запросы, в т.ч. через nginx
+├── examples/sample_request.json + sample.sh
+├── docker-compose.yml, Dockerfile, nginx.conf
+├── Makefile               # up, migrate, seed, test, sample
+├── pyproject.toml
+├── docs/
+└── README.md
+```
+
+---
+
+## 4. HTTP‑контракт ✅
+
+| Ситуация | Ответ | Тело |
+|---|---|---|
+| Успех | **201** | **пустое** |
+| Нет `Content-Type`, тип не `application/json` или charset не utf‑8 | **415** | ошибка `unsupported_media_type` |
+| Прочитано больше 1 МиБ (по фактическим байтам, до разбора JSON) | **413** | ошибка `payload_too_large` |
+| Тело не разбирается как JSON | **400** | ошибка `invalid_json` |
+| Невалидный пакет (структура, лишние поля, типы, `amount`, пустой или > 1000 платежей, `description`, UUID, платёж себе, переполнение) | **422** | ошибка с кодом причины |
+| Отклонённый пакет (неизвестная фирма, переполнение баланса получателя) | **422** | `unknown_firm` / `amount_out_of_range` |
+| Отклонённый пакет (нехватка средств) | **422** | ошибка `insufficient_funds` |
+| `lock_timeout`; исчерпаны 4 попытки при deadlock; БД недоступна и пакет точно не зафиксирован; `statement_timeout` | **503** | ошибка `service_unavailable` |
+| Неизвестный исход COMMIT | **500** | ошибка `commit_outcome_unknown`; без автоматического повтора |
+| Прочая ошибка до COMMIT | 500 | ошибка `internal_error` |
+
+Маршрут `POST /bulk_payments`. Тело ошибки: `{"error":{"code":"…","message":"…"}}`, для ошибок полей — `details` с путями (`payments[1].amount`); балансы не раскрываются. `Retry-After` в первой версии не отдаётся. Все пункты контракта закрыты ([`clarification.md`](clarification.md)).
+
+---
+
+## 5. Конвейер обработки запроса
+
+Порядок стадий фиксирован: первая сработавшая определяет ответ.
+
+| # | Стадия | Где | Ответ при ошибке |
+|---|---|---|---|
+| 1 | `Content-Type`: `application/json` без параметров или только с `charset=utf-8` (регистр не важен ✅, RFC 9110) | `body.py`, до чтения тела | 415 |
+| 2 | Чтение тела из `request.stream()` с подсчётом **фактически прочитанных байт**; как только их больше 1 048 576 — чтение прерывается. `Content-Length` решения не определяет. JSON до этого не разбирается | `body.py` | 413 |
+| 3 | Разбор JSON: `json.loads` | `body.py` | 400 |
+| 4 | Структура и типы: ровно ожидаемые поля (`extra="forbid"`), `amount` — строка, 1…1000 платежей; `description` — строка ≤ 1000 без NUL; UUID — канонический с дефисами, нормализация в нижний регистр | Pydantic `Model.model_validate(data)` | 422 `validation_error` |
+| 5 | `amount` (§5.1): синтаксис → длина целой части → точное сравнение центов | `money.py` | 422 `validation_error` / `amount_out_of_range` |
+| 6 | Без БД: Σ ≤ INT_MAX, нет платежа себе | `service.py` | 422 `amount_out_of_range` / `self_payment` |
+| 7 | Транзакция (§7) | `service.py` | 422 `unknown_firm` / `insufficient_funds` / `amount_out_of_range`, 503, 500 |
+
+FastAPI по умолчанию отвечает 422 на битый JSON, не проверяет `Content-Type` и не ограничивает тело. Поэтому эндпоинт принимает сырой `Request`, стадии 1–3 выполняются вручную, а `RequestValidationError` / `ValidationError` перехватываются собственным обработчиком.
+
+### 5.1. Деньги
+
+- `amount` проверяется **целиком**: `re.fullmatch`, а не `re.match` + `$` (в Python `$` совпадает перед завершающим `\n`, и `"100\n"` прошёл бы).
+- Только **ASCII‑цифры `[0-9]`**: `\d` в Python по умолчанию совпадает с любыми юникод‑цифрами (`"１２"`, `"١٢"`), а `int()` их принимает.
+- Перевод в центы целочисленно: целая часть × 100 + дробная, дополненная до 2 знаков. `float` не используется нигде.
+- ✅ Порядок (Q‑VAL‑2):
+  1. `re.fullmatch(r"(0|[1-9][0-9]*)(\.[0-9]{1,2})?", value)` — не подходит → 422 `validation_error`.
+  2. Целая часть длиннее **8** ASCII‑цифр → 422 `amount_out_of_range` **до** преобразования в число (гигантские строки не превращаются в int; TC‑048).
+  3. Иначе — точный перевод в центы и сравнение с `INT_MAX = 2_147_483_647` → больше — 422 `amount_out_of_range`.
+  4. Ноль → 422 `validation_error`.
+- Сумма пакета ≤ INT_MAX (стадия 6), новый баланс каждого получателя ≤ INT_MAX (под блокировкой, §7).
+
+---
+
+## 6. Ошибки → HTTP
+
+Доменные исключения в `errors.py`; один обработчик превращает их в ответ.
+
+| Исключение | HTTP | Код причины | Повтор транзакции |
+|---|---|---|---|
+| `UnsupportedMediaType` | 415 | `unsupported_media_type` | — |
+| `PayloadTooLarge` | 413 | `payload_too_large` | — |
+| `InvalidJson` | 400 | `invalid_json` | — |
+| `ValidationFailed` (включая Pydantic) | 422 | `validation_error` | — |
+| `SelfPayment` | 422 | `self_payment` | — |
+| `AmountOutOfRange` | 422 | `amount_out_of_range` | нет |
+| `UnknownFirm` | 422 | `unknown_firm` | нет |
+| `InsufficientFunds` | 422 | `insufficient_funds` | нет |
+| `LockTimeout` (`55P03`) | 503 | `service_unavailable` | **нет** |
+| `DeadlockRetriesExhausted` (`40P01` × 4) | 503 | `service_unavailable` | исчерпан |
+| `CommitOutcomeUnknown` | 500 | `commit_outcome_unknown` | **нет** |
+| `DatabaseUnavailable` (пакет точно не зафиксирован) | 503 | `service_unavailable` | нет |
+| `StatementTimeout` (`57014`) | 503 ✅ | `service_unavailable` | нет |
+| прочее | 500 | `internal_error` | нет |
+
+Ни один ответ не содержит `Retry-After` (Q‑API‑6). В теле 5xx нет стектрейса; стектрейс — в лог.
+
+---
+
+## 7. Транзакция и блокировки ✅
+
+Пессимистичная блокировка строк `firms` в порядке `id`, READ COMMITTED, **одна транзакция `engine.begin()` на попытку**.
+
+```python
+# псевдокод service.py — иллюстрация, не реализация
+for attempt in range(1, MAX_ATTEMPTS + 1):          # MAX_ATTEMPTS = 4
+    try:
+        with engine.begin() as conn:                 # BEGIN … COMMIT / ROLLBACK
+            conn.execute(text("SET LOCAL lock_timeout = '2s'"))
+            conn.execute(text("SET LOCAL statement_timeout = '5s'"))
+            rows = conn.execute(
+                select(firms.c.id, firms.c.uuid, firms.c.balance_cents)
+                .where(firms.c.uuid.in_(all_uuids))  # плательщик + уникальные получатели
+                .order_by(firms.c.id)
+                .with_for_update()
+            ).all()
+            check_all_found(rows)                    # → UnknownFirm
+            check_payer_funds(rows, total)           # → InsufficientFunds
+            check_payee_overflow(rows, credits)      # → AmountOutOfRange
+            conn.execute(insert(payments), payment_rows)          # без RETURNING
+            conn.execute(update(firms).where(firms.c.id == payer_id)
+                         .values(balance_cents=firms.c.balance_cents - total))
+            for payee_id in sorted(credits):         # по возрастанию id
+                conn.execute(update(firms).where(firms.c.id == payee_id)
+                             .values(balance_cents=firms.c.balance_cents + credits[payee_id]))
+        return 201                                   # только после успешного COMMIT
+    except Deadlock:                                 # SQLSTATE 40P01, подтверждённый
+        # здесь блок engine.begin() уже вышел: ROLLBACK выполнен,
+        # соединение возвращено в пул — пауза не держит соединение
+        if attempt == MAX_ATTEMPTS: raise DeadlockRetriesExhausted   # → 503
+        sleep(random.uniform(0.050, 0.100))          # 50–100 мс
+    # LockTimeout (55P03) → 503 сразу; CommitOutcomeUnknown → 500 сразу
+```
+
+- `INSERT` выполняется **без `RETURNING id`** (201 с пустым телом) — пакетной вставкой (executemany).
+- Каждая попытка начинает транзакцию заново и заново читает балансы под `FOR UPDATE` (TC‑153).
+
+Почему так:
+- **Двойная трата** (TC‑140/141): второй запрос того же плательщика ждёт на `FOR UPDATE`, после COMMIT первого читает уже уменьшенный баланс.
+- **Потерянное обновление** получателя (TC‑142): строка получателя тоже заблокирована, UPDATE относительный.
+- **Deadlock** на встречных и циклических пакетах (TC‑143…145): все транзакции берут блокировки в одном глобальном порядке — по возрастанию `id`; при `ORDER BY … FOR UPDATE` PostgreSQL блокирует строки в порядке сортировки. Поэтому повторов при встречных пакетах быть не должно — это проверяется (TC‑143). Повтор при `40P01` — страховка.
+- **Атомарность** (FR‑3, TC‑120…128): любое исключение внутри `engine.begin()` → ROLLBACK, включая сбой зачисления после списания (TC‑127).
+- Последний рубеж: `CHECK (balance_cents >= 0)`, `CHECK (amount_cents > 0)`; ошибка `integer out of range` перехватывается как `amount_out_of_range`.
+
+### 7.1. Повторы и таймауты ✅
+
+| Ситуация | Как распознаём | Действие |
+|---|---|---|
+| Подтверждённый deadlock | `psycopg.errors.DeadlockDetected`, SQLSTATE `40P01` | Откат, соединение возвращается в пул, пауза **50–100 мс**, весь пакет в **новой** транзакции; до 3 повторов после первой попытки (**максимум 4**); после 4‑й неудачи → 503 |
+| `lock_timeout` (2 с) | `psycopg.errors.LockNotAvailable`, `55P03` | **Без повтора** → 503 |
+| Неизвестный исход COMMIT | Ошибка соединения (`OperationalError` / `InterfaceError`) во время COMMIT, т.е. при выходе из `engine.begin()` после успешного тела транзакции | **Без автоматического повтора** → 500 `commit_outcome_unknown` |
+| БД недоступна, пакет точно не зафиксирован | ошибка соединения до начала транзакции или на этапе её тела (до маркера `body_done`) | Без повтора → 503 ✅ |
+| `statement_timeout` (5 с ✅ на SQL‑команду) | `psycopg.errors.QueryCanceled`, `57014` | Без повтора → 503 ✅ (откат, пакет точно не зафиксирован) |
+| Прочие ошибки | — | Без повтора → 500 / соответствующий 422 |
+
+Чтобы отличить сбой COMMIT от сбоя до него, `service.py` отмечает момент, когда тело транзакции выполнено и начинается COMMIT. Неизвестный исход нельзя повторять: пакет мог быть проведён, и повтор списал бы деньги дважды (идемпотентности нет — BL‑1).
+
+**Наблюдаемость попыток:** номер попытки и итоговое число попыток пишутся в лог запроса и доступны тестам (счётчик / хук), чтобы проверять «повторов не было» (TC‑143), «ровно 4 попытки» (TC‑151/152), «1 попытка» (TC‑127, TC‑128, TC‑148).
+
+### 7.2. Пул соединений ✅
+
+На инстанс — `create_engine(..., pool_size=10, max_overflow=5, pool_pre_ping=True)`. Суммарно по инстансам должно оставаться ниже `max_connections` PostgreSQL. Транзакция держит соединение только на время проведения пакета.
+
+---
+
+## 8. Модель данных ✅ (Q‑DB‑1)
+
+Таблицы, колонки и типы как в PDF; добавлены только ограничения, индексы и автоинкремент. В коде — `Table` в `tables.py` на общем `MetaData`; DDL ниже — то, что создаёт миграция.
+
+```sql
+CREATE TABLE firms (
+    id            INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    name          TEXT    NOT NULL,
+    balance_cents INTEGER NOT NULL CHECK (balance_cents >= 0),
+    uuid          TEXT    NOT NULL UNIQUE
+);
+
+CREATE TABLE payments (
+    id            INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    payer_firm_id INTEGER NOT NULL REFERENCES firms(id),
+    payee_firm_id INTEGER NOT NULL REFERENCES firms(id),
+    amount_cents  INTEGER NOT NULL CHECK (amount_cents > 0),
+    description   TEXT    NOT NULL                               -- пустая строка допустима
+);
+
+CREATE INDEX payments_payer_firm_id_idx ON payments (payer_firm_id);
+CREATE INDEX payments_payee_firm_id_idx ON payments (payee_firm_id);
+```
+
+- `GENERATED BY DEFAULT` позволяет сиду вставить `id` 1–3 из PDF; после сида последовательность сдвигается (`setval`).
+- ✅ `name`, `description` — `NOT NULL` (Q‑DB‑1); пустая `description` допустима.
+- `uuid` хранится в нижнем регистре; входные uuid нормализуются (Q‑VAL‑6).
+
+---
+
+## 9. Конфигурация
+
+| Переменная | По умолчанию |
+|---|---|
+| `DATABASE_URL` | `postgresql+psycopg://app:app@db:5432/payments` |
+| `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | 10 / 5 ✅ |
+| `DB_LOCK_TIMEOUT_MS` | 2000 ✅ |
+| `DB_STATEMENT_TIMEOUT_MS` | 5000 ✅ |
+| `DB_MAX_ATTEMPTS` | 4 ✅ (1 + 3 повтора, только при deadlock) |
+| `DB_RETRY_DELAY_MS` | 50–100 ✅ (случайно в диапазоне) |
+| `MAX_PAYMENTS_PER_REQUEST` | 1000 ✅ |
+| `MAX_BODY_BYTES` | 1 048 576 (1 МиБ) ✅ |
+| `MAX_DESCRIPTION_LENGTH` | 1000 ✅ |
+
+---
+
+## 10. Тестирование
+
+| Уровень | Инструмент | Кейсы |
+|---|---|---|
+| Юнит | pytest | TC‑180…184, раздел 3 (`amount`, в т.ч. TC‑047, 051, 052) |
+| Интеграционный | pytest + `TestClient` + PostgreSQL в Docker; каждый тест в чистой БД с сидом | разделы 1, 2, 4, 5, 6 |
+| Инъекция сбоев | обёртка над соединением / хук в `service.py`, бросающая ошибку на заданном шаге (UPDATE второго получателя, COMMIT, `40P01`) | TC‑120, 127, 128, 151…153 |
+| Конкурентный | pytest + пул потоков с httpx; для TC‑148 тест держит `FOR UPDATE` в параллельной сессии | раздел 7 |
+| Через балансировщик | `docker compose up` (2 инстанса + nginx), параллельные запросы на nginx | TC‑141, TC‑205 |
+| Приёмка | `make sample` — пример со стр. 4 | TC‑200…203 |
+
+Инварианты INV‑1…4 проверяются общими хелперами после каждого теста.
+
+---
+
+## 11. Запуск
+
+```
+make up        # docker compose up: db, migrate (+seed), app×2, nginx
+make sample    # curl примера со стр. 4 → 201 (пустое тело), балансы из PDF
+make test      # все тесты против PostgreSQL из compose
+```
+
+✅ Docker Compose — предпосылка основного сценария (указывается в README в разделе требований).
+
+---
+
+## 12. Наблюдаемость
+
+- Структурированный лог на каждый запрос: HTTP‑код, код причины, uuid плательщика, число платежей, сумма, длительность транзакции, **число попыток**. Тело и `description` целиком не логируются.
+- Метрики и трассировка — вне объёма.
+
+---
+
+## 13. Открытые вопросы архитектуры
+
+Нет. Решения A‑1…A‑9 приняты; ответ 503 на `statement_timeout` и нечувствительность `Content-Type` к регистру подтверждены 2026-12-19.
