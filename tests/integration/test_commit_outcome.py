@@ -144,3 +144,63 @@ def test_database_unreachable_is_503_and_the_app_keeps_serving():
         assert_error(client.post("/bulk_payments", json=BODY), 503, "service_unavailable")
     # Requests rejected before the database stage still get their own answers.
     assert client.post("/bulk_payments", content=b"{").status_code == 415
+
+
+# --- With an Idempotency-Key: the client can resend (I-06) ----------------------------------
+
+
+def key_count(engine: Engine) -> int:
+    with engine.connect() as conn:
+        return conn.execute(text("SELECT count(*) FROM idempotency_keys")).scalar_one()
+
+
+def post_with_key(client: TestClient):
+    return client.post("/bulk_payments", json=BODY, headers={"Idempotency-Key": "K"})
+
+
+def test_commit_applied_answer_lost_then_resend_is_a_replay(
+    client: TestClient, clean_db: Engine, monkeypatch: pytest.MonkeyPatch, attempts
+):
+    """AT-10: COMMIT went through, the answer was lost; the resend with the same key replays it."""
+    before = snapshot(clean_db)
+    original = clean_db.dialect.do_commit
+
+    def commit_then_fail(dbapi_connection):
+        original(dbapi_connection)
+        raise psycopg.OperationalError("connection lost after COMMIT")
+
+    monkeypatch.setattr(clean_db.dialect, "do_commit", commit_then_fail)
+    assert_error(post_with_key(client), 500, "commit_outcome_unknown")
+    monkeypatch.undo()
+    assert len(attempts) == 1  # the service does not retry by itself
+
+    resp = post_with_key(client)
+    assert resp.status_code == 201
+    assert resp.headers["idempotent-replayed"] == "true"
+    assert len(attempts) == 1  # the replay locks no firms
+    assert_batch_applied(before, snapshot(clean_db), payer_firm_id=1, n_payments=1)  # exactly once
+    assert key_count(clean_db) == 1
+
+
+def test_commit_not_applied_then_resend_applies(
+    client: TestClient, clean_db: Engine, monkeypatch: pytest.MonkeyPatch, attempts
+):
+    """AT-11: the backend died before COMMIT; the resend with the same key applies the batch."""
+    before = snapshot(clean_db)
+    original = clean_db.dialect.do_commit
+
+    def commit_on_dead_connection(dbapi_connection):
+        terminate_backend(clean_db, dbapi_connection.info.backend_pid)
+        original(dbapi_connection)
+
+    monkeypatch.setattr(clean_db.dialect, "do_commit", commit_on_dead_connection)
+    assert_error(post_with_key(client), 500, "commit_outcome_unknown")
+    monkeypatch.undo()
+    assert_unchanged(before, snapshot(clean_db))
+    assert key_count(clean_db) == 0
+
+    resp = post_with_key(client)
+    assert resp.status_code == 201
+    assert "idempotent-replayed" not in resp.headers
+    assert_batch_applied(before, snapshot(clean_db), payer_firm_id=1, n_payments=1)
+    assert key_count(clean_db) == 1

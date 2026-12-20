@@ -145,3 +145,38 @@ def test_successful_batch_after_a_failed_one(client: TestClient, clean_db: Engin
     monkeypatch.undo()
     assert client.post("/bulk_payments", json=BODY).status_code == 201
     assert snapshot(clean_db).balances == {1: 4_970_000, 2: 60_000, 3: 220_000}
+
+
+# --- With an Idempotency-Key (I-06, AT-9) ------------------------------------------------
+
+
+def key_count(engine: Engine) -> int:
+    with engine.connect() as conn:
+        return conn.execute(text("SELECT count(*) FROM idempotency_keys")).scalar_one()
+
+
+@pytest.mark.parametrize("step", ["key_claimed", "insert_payments", "debit_payer", "credit_payee_1", "credit_payee_2"])
+def test_failure_with_a_key_rolls_the_key_back_and_a_resend_applies(
+    client: TestClient, clean_db: Engine, monkeypatch: pytest.MonkeyPatch, step: str
+):
+    """AT-9: the key row goes with everything else; resending with the same key applies the batch once."""
+
+    def fail(s: str, conn: Connection) -> None:
+        if s == step:
+            raise InjectedFailure()
+
+    monkeypatch.setattr(service, "fault_hook", fail)
+    before = snapshot(clean_db)
+    resp = client.post("/bulk_payments", json=BODY, headers={"Idempotency-Key": "K"})
+    assert resp.status_code == 500 and resp.json()["error"]["code"] == "internal_error"
+    assert_unchanged(before, snapshot(clean_db))
+    assert key_count(clean_db) == 0
+
+    monkeypatch.undo()
+    resp = client.post("/bulk_payments", json=BODY, headers={"Idempotency-Key": "K"})
+    assert resp.status_code == 201
+    assert "idempotent-replayed" not in resp.headers  # applied now, not a replay
+    after = snapshot(clean_db)
+    assert after.balances == {1: 4_970_000, 2: 60_000, 3: 220_000}
+    assert len(after.payments) == 2
+    assert key_count(clean_db) == 1
