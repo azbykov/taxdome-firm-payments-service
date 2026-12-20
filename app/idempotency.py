@@ -9,11 +9,20 @@ import hashlib
 import json
 import re
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 from app.errors import InvalidIdempotencyKey
 from app.schemas import Batch
 
 MAX_KEY_LENGTH = 255
+
+
+@dataclass(frozen=True)
+class IdempotencyKey:
+    """A request's key and the fingerprint of its batch, as process_batch takes them."""
+
+    key: str
+    request_hash: bytes  # fingerprint(batch), 32 bytes
 
 # ASCII only, listed explicitly: no spaces, no comma (repeated headers may be
 # folded into "a, b"), no quotes or backslash. fullmatch, so "abc\n" fails too.

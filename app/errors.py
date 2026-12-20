@@ -90,6 +90,12 @@ class InsufficientFunds(DomainError):
     message = "The payer's balance does not cover the batch."
 
 
+class IdempotencyKeyReused(DomainError):
+    http_status = 409
+    code = "idempotency_key_reused"
+    message = "This Idempotency-Key was already used for a different batch; nothing was changed."
+
+
 class ServiceUnavailable(DomainError):
     http_status = 503
     code = "service_unavailable"

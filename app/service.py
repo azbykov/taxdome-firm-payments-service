@@ -5,14 +5,21 @@ It is an early rejection only; balances are checked again under the row locks.
 
 process_batch is stage 7 (architecture §7): one attempt is one transaction.
 It is retried on deadlock only; a failed COMMIT is never retried.
+
+With an Idempotency-Key (architecture §7.3, docs/idempotency.md §3) the key row
+is inserted first, before the firms are locked, and committed together with
+the payments. A key that is already committed ends the transaction with a
+ROLLBACK: a replay of the same batch, or 409 for a different one.
 """
 
+import enum
 import random
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
 from sqlalchemy import Connection, Engine, insert, select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 
@@ -21,18 +28,21 @@ from app.errors import (
     AmountOutOfRange,
     CommitOutcomeUnknown,
     DeadlockRetriesExhausted,
+    IdempotencyKeyReused,
     InsufficientFunds,
     PoolExhausted,
     SelfPayment,
     UnknownFirm,
 )
+from app.idempotency import IdempotencyKey
 from app.money import INT_MAX
 from app.schemas import Batch
-from app.tables import firms, payments
+from app.tables import firms, idempotency_keys, payments
 
 
 # Fault injection point for tests (T12): called before each write step with the step
-# name and the transaction's connection. Steps: "insert_payments", "debit_payer",
+# name and the transaction's connection. Steps: "key_claimed" (with a key, right after
+# its row was inserted, before the firms are locked), "insert_payments", "debit_payer",
 # "credit_payee_1", "credit_payee_2", ... (payees in ascending id order). No-op in production.
 FaultHook = Callable[[str, Connection], None]
 
@@ -55,6 +65,13 @@ class BatchStats:
 
     attempts: int = 0
     transaction_ms: float = 0.0  # time inside transactions, pauses excluded
+    replayed: bool = False  # the key was already committed for this batch: nothing was written
+
+
+class _Result(enum.Enum):
+    APPLIED = "applied"  # the batch was written and committed
+    REPLAYED = "replayed"  # the key is committed with the same fingerprint; ROLLBACK
+    CONFLICT = "conflict"  # the key is committed with another fingerprint; ROLLBACK
 
 
 @dataclass(frozen=True)
@@ -96,6 +113,7 @@ def process_batch(
     statement_timeout_ms: int = 5000,
     max_attempts: int = MAX_ATTEMPTS,
     stats: BatchStats | None = None,
+    idempotency: IdempotencyKey | None = None,
 ) -> int:
     """Apply the whole batch in one transaction, or nothing. Returns the number of attempts.
 
@@ -107,19 +125,27 @@ def process_batch(
     UnknownFirm / InsufficientFunds / AmountOutOfRange (422), LockTimeout /
     StatementTimeout / DatabaseUnavailable / PoolExhausted (503), CommitOutcomeUnknown (500),
     or the original error (500).
+
+    With `idempotency`: a replay of a committed batch sets stats.replayed and
+    returns normally; the same key with another batch raises IdempotencyKeyReused
+    (409) after the transaction has ended.
     """
     stats = stats if stats is not None else BatchStats()
     for attempt in range(1, max_attempts + 1):
         stats.attempts = attempt
         started = time.perf_counter()
         try:
-            _attempt(engine, prepared, lock_timeout_ms, statement_timeout_ms)
-            return attempt
+            result = _attempt(engine, prepared, idempotency, lock_timeout_ms, statement_timeout_ms)
         except PoolTimeout as exc:
             # No connection within pool_timeout: no transaction was started.
             raise PoolExhausted() from exc
         except DBAPIError as exc:
             error = exc
+        else:
+            if result is _Result.CONFLICT:
+                raise IdempotencyKeyReused()
+            stats.replayed = result is _Result.REPLAYED
+            return attempt
         finally:
             stats.transaction_ms += _ms_since(started)  # pauses are not counted
 
@@ -145,24 +171,73 @@ def retry_delay() -> float:
     return random.uniform(RETRY_DELAY_MIN_S, RETRY_DELAY_MAX_S)
 
 
-def _attempt(engine: Engine, prepared: PreparedBatch, lock_timeout_ms: int, statement_timeout_ms: int) -> None:
-    """One transaction: BEGIN ... COMMIT, or ROLLBACK when anything inside raises.
+def _attempt(
+    engine: Engine,
+    prepared: PreparedBatch,
+    idempotency: IdempotencyKey | None,
+    lock_timeout_ms: int,
+    statement_timeout_ms: int,
+) -> _Result:
+    """One transaction: BEGIN ... COMMIT, or ROLLBACK.
+
+    COMMIT happens in one place only: leaving the block normally after _apply.
+    A committed key (branch A) ends the transaction with an explicit ROLLBACK
+    before returning, so the context manager has nothing left to commit, and a
+    broken connection there can never look like an unknown COMMIT outcome.
 
     A failure before body_done leaves the batch certainly not committed. A failure
     after it happened during COMMIT: the batch may or may not have been applied,
     so it is reported as CommitOutcomeUnknown (500) and never retried, because a
-    retry could debit the payer twice (there is no idempotency key, BL-1).
+    retry could debit the payer twice. A client with an Idempotency-Key can resend.
     """
     body_done = False
     try:
-        with engine.begin() as conn:
+        # Not engine.begin(): branch A needs the transaction object to roll it back.
+        with engine.connect() as conn, conn.begin() as transaction:
             _set_timeouts(conn, lock_timeout_ms, statement_timeout_ms)
+            if idempotency is not None:
+                stored_hash = _claim_key(conn, idempotency)
+                if stored_hash is not None:  # branch A: committed by an earlier request
+                    transaction.rollback()  # nothing was written; no COMMIT
+                    if stored_hash == idempotency.request_hash:
+                        return _Result.REPLAYED
+                    return _Result.CONFLICT
+                fault_hook("key_claimed", conn)  # branch B: the key row is ours, uncommitted
             _apply(conn, prepared)
             body_done = True  # leaving the block now issues COMMIT
+        return _Result.APPLIED
     except Exception as exc:
         if body_done:
             raise CommitOutcomeUnknown() from exc
         raise
+
+
+def _claim_key(conn: Connection, idempotency: IdempotencyKey) -> bytes | None:
+    """Step 1 of docs/idempotency.md §3.2. None: the key row is ours (uncommitted).
+
+    Otherwise the request_hash of the committed row. If another transaction holds
+    an uncommitted row with this key, the INSERT waits for it (up to lock_timeout,
+    then 55P03 -> 503): after its COMMIT, DO NOTHING returns no row and the
+    SELECT, a new statement with a new snapshot under READ COMMITTED, sees the
+    committed row; after its ROLLBACK the INSERT goes through.
+    """
+    for _ in range(2):
+        claimed = conn.execute(
+            pg_insert(idempotency_keys)
+            .values(key=idempotency.key, request_hash=idempotency.request_hash)
+            .on_conflict_do_nothing(index_elements=[idempotency_keys.c.key])
+            .returning(idempotency_keys.c.key)
+        ).first()
+        if claimed is not None:
+            return None
+        stored = conn.execute(
+            select(idempotency_keys.c.request_hash).where(idempotency_keys.c.key == idempotency.key)
+        ).scalar_one_or_none()
+        if stored is not None:
+            return bytes(stored)
+        # The row was deleted between the two statements (only possible with a
+        # manual cleanup, §4.7): the key is free again, so try to claim it once more.
+    raise RuntimeError("idempotency key neither claimed nor found")
 
 
 def _set_timeouts(conn: Connection, lock_timeout_ms: int, statement_timeout_ms: int) -> None:

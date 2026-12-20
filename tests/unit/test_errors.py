@@ -38,6 +38,7 @@ EXPECTED = [
     (errors.AmountOutOfRange, 422, "amount_out_of_range"),
     (errors.UnknownFirm, 422, "unknown_firm"),
     (errors.InsufficientFunds, 422, "insufficient_funds"),
+    (errors.IdempotencyKeyReused, 409, "idempotency_key_reused"),
     (errors.LockTimeout, 503, "service_unavailable"),
     (errors.DeadlockRetriesExhausted, 503, "service_unavailable"),
     (errors.CommitOutcomeUnknown, 500, "commit_outcome_unknown"),

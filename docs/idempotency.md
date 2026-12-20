@@ -217,38 +217,34 @@ L (id 2) имеет 50 000 центов. Запрос `L → N "300"` с клю�
 
 **Проблема.** Сейчас `_attempt` открывает транзакцию через `with engine.begin() as conn:`. Этот блок делает COMMIT при любом обычном выходе. Если ветка А просто вернёт результат из блока, на read-only транзакцию уйдёт COMMIT. А сбой соединения во время этого COMMIT код сочтёт `commit_outcome_unknown` и ответит 500 вместо повтора.
 
-**Решение.** `_attempt` сам управляет транзакцией, а COMMIT и ROLLBACK в нём стоят явно, каждый ровно в одном месте:
+**Решение** (реализовано в I‑04). `_attempt` открывает транзакцию как `with engine.connect() as conn, conn.begin() as transaction:`, а не через `engine.begin()`, чтобы у ветки А был объект транзакции. Ветка А вызывает `transaction.rollback()` до выхода из блока, поэтому при обычном выходе контекстному менеджеру нечего коммитить:
 
 ```python
-def _attempt(engine, prepared, idem, lock_timeout_ms, statement_timeout_ms) -> Result:
-    with engine.connect() as conn:          # close() вернёт соединение в пул
-        trans = conn.begin()
-        committing = False
-        try:
-            _set_timeouts(conn, lock_timeout_ms, statement_timeout_ms)
-            if idem is not None:
-                found = _claim_key(conn, idem)       # шаги ①-②
-                if found is not None:                # ветка А
-                    trans.rollback()                 # явный ROLLBACK, COMMIT не выполняется
-                    return Result.REPLAYED if found == idem.hash else Result.CONFLICT
-            _apply(conn, prepared)                   # шаги ③-⑥ (ветка Б и путь без ключа)
-            committing = True
-            trans.commit()                           # единственный COMMIT в сервисе
-            return Result.APPLIED
-        except Exception as exc:
-            if committing:
-                raise CommitOutcomeUnknown() from exc
-            if trans.is_active:
-                trans.rollback()
-            raise
+body_done = False
+try:
+    with engine.connect() as conn, conn.begin() as transaction:
+        _set_timeouts(conn, lock_timeout_ms, statement_timeout_ms)
+        if idempotency is not None:
+            stored_hash = _claim_key(conn, idempotency)      # шаги ①-②
+            if stored_hash is not None:                      # ветка А
+                transaction.rollback()                       # явный ROLLBACK, COMMIT не выполняется
+                return REPLAYED if stored_hash == idempotency.request_hash else CONFLICT
+            fault_hook("key_claimed", conn)                  # ветка Б: строка ключа наша
+        _apply(conn, prepared)                               # шаги ③-⑥
+        body_done = True                                     # выход из блока = единственный COMMIT
+    return APPLIED
+except Exception as exc:
+    if body_done:
+        raise CommitOutcomeUnknown() from exc
+    raise                                                    # ROLLBACK уже сделал контекстный менеджер
 ```
 
 Правила:
 
-* `trans.commit()` вызывается только в одном месте, после `_apply`. Ветка А до него не доходит.
-* `committing = True` ставится непосредственно перед `trans.commit()`. Поэтому `CommitOutcomeUnknown` возможен только на пути, который что-то записал.
+* COMMIT выполняется только в одном месте: при обычном выходе из блока после `_apply`. Ветка А выходит из блока с уже откатанной транзакцией.
+* `body_done = True` ставится непосредственно перед выходом из блока. Поэтому `CommitOutcomeUnknown` возможен только на пути, который что-то записал.
 * Ветка А возвращает `REPLAYED` или `CONFLICT` как значение, а не как исключение. 409 поднимает `process_batch` уже **после** выхода из транзакции, чтобы ответ не зависел от обработчика исключений внутри неё.
-* Сбой на `trans.rollback()` в ветке А (обрыв соединения) классифицируется как сейчас через `classify`: 503 `service_unavailable`. Ничего не записано, так что это верно.
+* Сбой на `transaction.rollback()` в ветке А (обрыв соединения) классифицируется как сейчас через `classify`: 503 `service_unavailable`. Ничего не записано, так что это верно.
 * Путь без ключа идёт через тот же `_attempt` и делает те же команды, что сейчас (`SET LOCAL`, `FOR UPDATE`, записи, COMMIT). Существующие тесты T12–T16 должны пройти без изменений, это и есть проверка.
 
 **Как проверить выход без COMMIT** (I‑06, `tests/integration/test_idempotency_tx.py`):
@@ -400,7 +396,7 @@ def _attempt(engine, prepared, idem, lock_timeout_ms, statement_timeout_ms) -> R
 | I‑01 | Разбор заголовка: формат, длина, кавычки, повтор заголовка; ошибка `InvalidIdempotencyKey` (400) | `app/idempotency.py`, `app/errors.py`, `tests/unit/test_idempotency_key.py` | Юнит‑тесты на каждое правило таблицы 1.2 зелёные |
 | I‑02 | Отпечаток `fingerprint(batch) -> bytes` | `app/idempotency.py`, `tests/unit/test_fingerprint.py` | По тесту на R1–R9, все зелёные; хэш 32 байта. R10 и R11 зависят от HTTP-конвейера и проверяются в I‑05 |
 | I‑03 | Миграция и таблица; `make reset` очищает и ключи | `migrations/versions/0002_idempotency_keys.py`, `app/tables.py`, `scripts/reset.sql`, `tests/integration/test_migrations.py`, `tests/integration/test_schema.py`, `tests/integration/test_seed.py` | upgrade → downgrade → upgrade работает; `test_migration_matches_metadata` зелёный; CHECK на длину ключа и хэша проверены |
-| I‑04 | Сервис: явное управление транзакцией в `_attempt` (раздел 3.6) вместо `engine.begin()`; `process_batch(..., idempotency=None)`, шаги ①–②, ветки А/Б, хук `key_claimed`; результат `Outcome(attempts, replayed)` вместо `int`. Сначала переход на явную транзакцию без ключа: старые тесты T12–T16 зелёные без правок | `app/service.py`, `app/errors.py` (`IdempotencyKeyReused` 409), `tests/integration/test_service.py`, `tests/integration/test_idempotency.py` | AT‑3, AT‑4, AT‑6…AT‑8 на уровне сервиса зелёные; путь без ключа не выполняет ни одного запроса к `idempotency_keys` (проверка через `before_cursor_execute`) |
+| I‑04 | Сервис: явное управление транзакцией в `_attempt` (раздел 3.6) вместо `engine.begin()`; `process_batch(..., idempotency=None)`, шаги ①–②, ветки А/Б, хук `key_claimed`; признак повтора в `BatchStats.replayed` (возвращаемое число попыток не меняется, старые вызовы не трогаем). Сначала переход на явную транзакцию без ключа: старые тесты T12–T16 зелёные без правок | `app/service.py`, `app/errors.py` (`IdempotencyKeyReused` 409), `tests/integration/test_service.py`, `tests/integration/test_idempotency.py` | AT‑3, AT‑4, AT‑6…AT‑8 на уровне сервиса зелёные; путь без ключа не выполняет ни одного запроса к `idempotency_keys` (проверка через `before_cursor_execute`) |
 | I‑05 | HTTP: чтение заголовка после Content-Type, `Idempotent-Replayed: true`, 409; сообщение `commit_outcome_unknown` | `app/api.py`, `app/body.py` (или зависимость в `api.py`), `app/errors.py`, `tests/integration/test_http_idempotency.py` | AT‑1…AT‑8, AT‑17…AT‑19 и правила R10, R11 через `TestClient` зелёные; весь `make test` зелёный без правок старых тестов (кроме тестов списка таблиц и порядка этапов) |
 | I‑06 | Откаты, COMMIT и выход без COMMIT | `tests/integration/test_rollback.py`, `tests/integration/test_commit_outcome.py`, `tests/integration/test_idempotency_tx.py` | AT‑9, AT‑10, AT‑11 и TX‑1…TX‑8 зелёные; мутация «COMMIT в ветке А» краснит TX‑1…TX‑4 |
 | I‑07 | Дедлоки | `tests/integration/test_retries.py` | AT‑16, AT‑16a зелёные; число попыток и паузы не изменились |
