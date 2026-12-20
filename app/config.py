@@ -1,9 +1,15 @@
 """Settings from environment variables."""
 
 import os
+import re
 from dataclasses import dataclass
 
 DEFAULT_DATABASE_URL = "postgresql+psycopg://app:app@db:5432/payments"
+
+# 1 attempt + up to 3 retries on deadlock (Q-DB-3, A-9). More would hold a request
+# longer than the agreed contract; 0 would never run the transaction.
+MIN_DB_MAX_ATTEMPTS = 1
+MAX_DB_MAX_ATTEMPTS = 4
 
 
 @dataclass(frozen=True)
@@ -15,13 +21,34 @@ class Settings:
     db_statement_timeout_ms: int = 5000
     db_max_attempts: int = 4
 
+    def __post_init__(self) -> None:
+        attempts = self.db_max_attempts
+        if type(attempts) is not int or not MIN_DB_MAX_ATTEMPTS <= attempts <= MAX_DB_MAX_ATTEMPTS:
+            raise ValueError(_attempts_message(attempts))
+
+
+def _attempts_message(value: object) -> str:
+    return (
+        f"DB_MAX_ATTEMPTS must be an integer from {MIN_DB_MAX_ATTEMPTS} "
+        f"to {MAX_DB_MAX_ATTEMPTS}, got {value!r}"
+    )
+
+
+def _max_attempts_from_env() -> int:
+    raw = os.environ.get("DB_MAX_ATTEMPTS", str(MAX_DB_MAX_ATTEMPTS))
+    # ASCII digits only: int() would also take " 3", "+3", "3_0" or "３".
+    if not re.fullmatch(r"[0-9]+", raw):
+        raise ValueError(_attempts_message(raw))
+    return int(raw)  # the range is checked by Settings
+
 
 def load_settings() -> Settings:
+    """Read the environment; raises ValueError on an invalid value, so startup fails."""
     return Settings(
         database_url=os.environ.get("DATABASE_URL", DEFAULT_DATABASE_URL),
         db_pool_size=int(os.environ.get("DB_POOL_SIZE", "10")),
         db_max_overflow=int(os.environ.get("DB_MAX_OVERFLOW", "5")),
         db_lock_timeout_ms=int(os.environ.get("DB_LOCK_TIMEOUT_MS", "2000")),
         db_statement_timeout_ms=int(os.environ.get("DB_STATEMENT_TIMEOUT_MS", "5000")),
-        db_max_attempts=int(os.environ.get("DB_MAX_ATTEMPTS", "4")),
+        db_max_attempts=_max_attempts_from_env(),
     )
