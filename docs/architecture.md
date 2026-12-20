@@ -63,11 +63,12 @@
 │   ├── main.py            # создание FastAPI, роутер, обработчики ошибок
 │   ├── api.py             # эндпоинт POST /bulk_payments
 │   ├── body.py            # проверка Content-Type, чтение тела с лимитом 1 МиБ, json.loads
+│   ├── idempotency.py     # разбор Idempotency-Key, отпечаток пакета (BL-1)
 │   ├── schemas.py         # Pydantic-модель запроса
 │   ├── money.py           # amount → центы (fullmatch, ASCII [0-9]), лимиты INTEGER
-│   ├── service.py         # проведение пакета: engine.begin(), блокировки, повторы
+│   ├── service.py         # проведение пакета: явная транзакция, ключ идемпотентности, блокировки, повторы
 │   ├── db.py              # Engine, пул, таймауты, классификация ошибок psycopg
-│   ├── tables.py          # MetaData + Table("firms"), Table("payments")
+│   ├── tables.py          # MetaData + Table("firms"), Table("payments"), Table("idempotency_keys")
 │   ├── errors.py          # доменные исключения → HTTP-коды и коды причин
 │   └── config.py          # настройки из переменных окружения
 ├── migrations/            # Alembic: схема + ограничения + индексы
@@ -91,17 +92,20 @@
 | Ситуация | Ответ | Тело |
 |---|---|---|
 | Успех | **201** | **пустое** |
+| Повтор: тот же `Idempotency-Key`, тот же пакет, первый зафиксирован | **201** + `Idempotent-Replayed: true` | **пустое** |
+| Тот же `Idempotency-Key`, другой пакет | **409** | ошибка `idempotency_key_reused` |
+| `Idempotency-Key` есть, но неверный | **400** | ошибка `invalid_idempotency_key` |
 | Нет `Content-Type`, тип не `application/json` или charset не utf‑8 | **415** | ошибка `unsupported_media_type` |
 | Прочитано больше 1 МиБ (по фактическим байтам, до разбора JSON) | **413** | ошибка `payload_too_large` |
 | Тело не разбирается как JSON | **400** | ошибка `invalid_json` |
 | Невалидный пакет (структура, лишние поля, типы, `amount`, пустой или > 1000 платежей, `description`, UUID, платёж себе, переполнение) | **422** | ошибка с кодом причины |
 | Отклонённый пакет (неизвестная фирма, переполнение баланса получателя) | **422** | `unknown_firm` / `amount_out_of_range` |
 | Отклонённый пакет (нехватка средств) | **422** | ошибка `insufficient_funds` |
-| `lock_timeout`; исчерпаны 4 попытки при deadlock; БД недоступна и пакет точно не зафиксирован; `statement_timeout` | **503** | ошибка `service_unavailable` |
+| `lock_timeout` (в том числе ожидание ключа, занятого параллельным запросом); исчерпаны 4 попытки при deadlock; БД недоступна и пакет точно не зафиксирован; `statement_timeout` | **503** | ошибка `service_unavailable` |
 | Неизвестный исход COMMIT | **500** | ошибка `commit_outcome_unknown`; без автоматического повтора |
 | Прочая ошибка до COMMIT | 500 | ошибка `internal_error` |
 
-Маршрут `POST /bulk_payments`. Тело ошибки: `{"error":{"code":"…","message":"…"}}`, для ошибок полей — `details` с путями (`payments[1].amount`); балансы не раскрываются. `Retry-After` в первой версии не отдаётся. Все пункты контракта закрыты ([`clarification.md`](clarification.md)).
+Маршрут `POST /bulk_payments`. Тело ошибки: `{"error":{"code":"…","message":"…"}}`, для ошибок полей — `details` с путями (`payments[1].amount`); балансы не раскрываются. `Retry-After` в первой версии не отдаётся. Все пункты контракта закрыты ([`clarification.md`](clarification.md)). Заголовок `Idempotency-Key` необязательный; без него контракт прежний ([`idempotency.md`](idempotency.md), Q‑IDEM‑1…8).
 
 ---
 
@@ -112,12 +116,14 @@
 | # | Стадия | Где | Ответ при ошибке |
 |---|---|---|---|
 | 1 | `Content-Type`: `application/json` без параметров или только с `charset=utf-8` (регистр не важен ✅, RFC 9110) | `body.py`, до чтения тела | 415 |
+| 1a | `Idempotency-Key`, если есть: ровно один заголовок, `[A-Za-z0-9._:~+/=-]{1,255}` или то же в кавычках | `idempotency.py`, до чтения тела | 400 `invalid_idempotency_key` |
 | 2 | Чтение тела из `request.stream()` с подсчётом **фактически прочитанных байт**; как только их больше 1 048 576 — чтение прерывается. `Content-Length` решения не определяет. JSON до этого не разбирается | `body.py` | 413 |
 | 3 | Разбор JSON: `json.loads` | `body.py` | 400 |
 | 4 | Структура и типы: ровно ожидаемые поля (`extra="forbid"`), `amount` — строка, 1…1000 платежей; `description` — строка ≤ 1000 без NUL; UUID — канонический с дефисами, нормализация в нижний регистр | Pydantic `Model.model_validate(data)` | 422 `validation_error` |
 | 5 | `amount` (§5.1): синтаксис → длина целой части → точное сравнение центов | `money.py` | 422 `validation_error` / `amount_out_of_range` |
 | 6 | Без БД: Σ ≤ INT_MAX, нет платежа себе | `service.py` | 422 `amount_out_of_range` / `self_payment` |
-| 7 | Транзакция (§7) | `service.py` | 422 `unknown_firm` / `insufficient_funds` / `amount_out_of_range`, 503, 500 |
+| 6a | С ключом: отпечаток пакета, SHA‑256 канонического JSON (правила R1–R11, [`idempotency.md`](idempotency.md) §2) | `idempotency.py` | — |
+| 7 | Транзакция (§7, §7.3) | `service.py` | 201 + `Idempotent-Replayed`, 409, 422 `unknown_firm` / `insufficient_funds` / `amount_out_of_range`, 503, 500 |
 
 FastAPI по умолчанию отвечает 422 на битый JSON, не проверяет `Content-Type` и не ограничивает тело. Поэтому эндпоинт принимает сырой `Request`, стадии 1–3 выполняются вручную, а `RequestValidationError` / `ValidationError` перехватываются собственным обработчиком.
 
@@ -144,6 +150,8 @@ FastAPI по умолчанию отвечает 422 на битый JSON, не 
 | `UnsupportedMediaType` | 415 | `unsupported_media_type` | — |
 | `PayloadTooLarge` | 413 | `payload_too_large` | — |
 | `InvalidJson` | 400 | `invalid_json` | — |
+| `InvalidIdempotencyKey` | 400 | `invalid_idempotency_key` | — |
+| `IdempotencyKeyReused` | 409 | `idempotency_key_reused` | — (поднимается после выхода из транзакции) |
 | `ValidationFailed` (включая Pydantic) | 422 | `validation_error` | — |
 | `SelfPayment` | 422 | `self_payment` | — |
 | `AmountOutOfRange` | 422 | `amount_out_of_range` | нет |
@@ -162,7 +170,7 @@ FastAPI по умолчанию отвечает 422 на битый JSON, не 
 
 ## 7. Транзакция и блокировки ✅
 
-Пессимистичная блокировка строк `firms` в порядке `id`, READ COMMITTED, **одна транзакция `engine.begin()` на попытку**.
+Пессимистичная блокировка строк `firms` в порядке `id`, READ COMMITTED, **одна транзакция на попытку**. Псевдокод ниже — путь без ключа, как он реализован в T10–T15 через `engine.begin()`. С BL‑1 транзакция управляется явно (`conn.begin()`, один `commit()`, явный `rollback()`), а путь с ключом добавляет шаг перед блокировкой фирм — §7.3.
 
 ```python
 # псевдокод service.py — иллюстрация, не реализация
@@ -216,13 +224,36 @@ for attempt in range(1, MAX_ATTEMPTS + 1):          # MAX_ATTEMPTS = 4
 | `statement_timeout` (5 с ✅ на SQL‑команду) | `psycopg.errors.QueryCanceled`, `57014` | Без повтора → 503 ✅ (откат, пакет точно не зафиксирован) |
 | Прочие ошибки | — | Без повтора → 500 / соответствующий 422 |
 
-Чтобы отличить сбой COMMIT от сбоя до него, `service.py` отмечает момент, когда тело транзакции выполнено и начинается COMMIT. Неизвестный исход нельзя повторять: пакет мог быть проведён, и повтор списал бы деньги дважды (идемпотентности нет — BL‑1).
+Чтобы отличить сбой COMMIT от сбоя до него, `service.py` отмечает момент, когда тело транзакции выполнено и начинается COMMIT. Неизвестный исход сервер сам не повторяет: пакет мог быть проведён, и повтор списал бы деньги дважды. Клиент без ключа должен сначала проверить состояние; клиент с `Idempotency-Key` повторяет тот же запрос с тем же ключом и получает либо повтор (201 + `Idempotent-Replayed`), либо первое проведение (§7.3).
 
 **Наблюдаемость попыток:** номер попытки и итоговое число попыток пишутся в лог запроса и доступны тестам (счётчик / хук), чтобы проверять «повторов не было» (TC‑143), «ровно 4 попытки» (TC‑151/152), «1 попытка» (TC‑127, TC‑128, TC‑148).
 
 ### 7.2. Пул соединений ✅
 
 На инстанс — `create_engine(..., pool_size=10, max_overflow=5, pool_pre_ping=True)`. Суммарно по инстансам должно оставаться ниже `max_connections` PostgreSQL. Транзакция держит соединение только на время проведения пакета.
+
+### 7.3. Ключ идемпотентности ✅ (BL‑1)
+
+Полная схема, разбор сбоев и тесты — [`idempotency.md`](idempotency.md) §3–§5. Кратко:
+
+```sql
+BEGIN; SET LOCAL lock_timeout …; SET LOCAL statement_timeout …;
+-- ① первая команда, до любых блокировок фирм
+INSERT INTO idempotency_keys (key, request_hash) VALUES (:key, :hash)
+ON CONFLICT (key) DO NOTHING RETURNING key;
+-- 0 строк → ветка А: SELECT request_hash … WHERE key = :key; ROLLBACK;
+--           совпал → 201 + Idempotent-Replayed, нет → 409
+-- 1 строка → ветка Б: SELECT … FOR UPDATE, проверки, INSERT payments, UPDATE firms;
+--           COMMIT фиксирует строку ключа вместе с платежами и балансами
+```
+
+- **Исход первого запроса** второй экземпляр узнаёт от PostgreSQL: вставка в уникальный индекс ждёт окончания транзакции, которая вставила тот же ключ. После её COMMIT `DO NOTHING` вернёт 0 строк и новый снимок (READ COMMITTED) увидит строку; после ROLLBACK вставка пройдёт. Статуса «в обработке» нет, ключ не «зависает».
+- **Только READ COMMITTED.** На REPEATABLE READ шаг ① после параллельного COMMIT дал бы `40001`.
+- **Порядок блокировок:** ключ берётся первым, а ожидающая его транзакция не держит ничего, поэтому цикл ожиданий невозможен; §7 (одна блокировка фирм по возрастанию `id`) не меняется.
+- **Ветка А без COMMIT:** явный `trans.rollback()`; `commit()` в `_attempt` один, после записей. Сбой соединения в ветке А → 503, а не `commit_outcome_unknown`.
+- **Отказы не запоминаются:** любой откат удаляет и строку ключа.
+- **Повтор при deadlock** перезапускает транзакцию вместе с шагом ①; если за паузу другой запрос с тем же ключом зафиксировался, вторая попытка вернёт повтор.
+- **Без ключа** шаг ① не выполняется, команды те же, что раньше.
 
 ---
 
@@ -253,6 +284,19 @@ CREATE INDEX payments_payee_firm_id_idx ON payments (payee_firm_id);
 - `GENERATED BY DEFAULT` позволяет сиду вставить `id` 1–3 из PDF; после сида последовательность сдвигается (`setval`).
 - ✅ `name`, `description` — `NOT NULL` (Q‑DB‑1); пустая `description` допустима.
 - `uuid` хранится в нижнем регистре; входные uuid нормализуются (Q‑VAL‑6).
+
+**Исключение из Q‑DB‑1 (Q‑IDEM‑8, BL‑1)** — миграция `0002_idempotency_keys`:
+
+```sql
+CREATE TABLE idempotency_keys (
+    key          TEXT        NOT NULL PRIMARY KEY CHECK (char_length(key) BETWEEN 1 AND 255),
+    request_hash BYTEA       NOT NULL CHECK (octet_length(request_hash) = 32),  -- SHA-256 отпечатка
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+```
+
+- Строка существует только для успешно зафиксированного пакета, поэтому статус и тело ответа не хранятся: ответ всегда «201, пустое тело».
+- Хранение бессрочное (Q‑IDEM‑7); `created_at` оставлен для будущей очистки.
 
 ---
 
