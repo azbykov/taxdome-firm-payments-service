@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+# A newer push to the same branch or PR cancels the run still in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Unit, integration and concurrency tests against PostgreSQL from compose.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.8.20"
+
+      - name: Install dependencies
+        run: make install
+
+      - name: Start PostgreSQL
+        run: make db-up
+
+      - name: make test
+        run: make test
+
+      - name: Database logs
+        if: failure()
+        run: docker compose logs db
+
+      - name: Stop
+        if: always()
+        run: make clean
+
+  # The whole system (nginx, app1, app2, PostgreSQL) as a reviewer runs it.
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.8.20"
+
+      - name: Install dependencies
+        run: make install
+
+      - name: make up
+        run: make up
+
+      - name: make test-compose
+        run: make test-compose
+
+      # test-compose leaves its own data behind; start the sample from the task's state.
+      - name: make sample
+        run: |
+          make reset
+          make sample
+
+      - name: Service logs
+        if: failure()
+        run: docker compose logs
+
+      - name: Stop
+        if: always()
+        run: make clean

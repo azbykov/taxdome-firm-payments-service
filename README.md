@@ -96,6 +96,19 @@ by mutation: break the mechanism on purpose (drop `FOR UPDATE`, lock the payer
 before the payees, commit after the debit, retry every error...) and see the
 tests go red. None of those changes is committed.
 
+### Continuous integration
+
+GitHub Actions (`.github/workflows/ci.yml`) runs on every push and every pull
+request, on `ubuntu-latest`, with the same `make` targets as above:
+
+| Job | Steps |
+|---|---|
+| `test` | `make install`, `make db-up`, `make test` |
+| `compose` | `make install`, `make up`, `make test-compose`, then `make reset` and `make sample` (201 and the task's balances) |
+
+A failed job prints the container logs; both jobs end with `make clean`. A newer
+push to the same branch cancels the run still in progress.
+
 ## The solution
 
 ### At a glance
