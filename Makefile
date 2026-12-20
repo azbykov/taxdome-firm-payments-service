@@ -1,4 +1,4 @@
-.PHONY: install test test-unit test-integration test-compose db-up db-down up down clean logs migrate seed reset
+.PHONY: install test test-unit test-integration test-compose db-up db-down up down clean logs migrate seed reset sample
 
 install:
 	uv sync --frozen
@@ -53,3 +53,8 @@ seed:
 # Deletes all firms and payments, then seeds the PDF state.
 reset:
 	cat scripts/reset.sql scripts/seed.sql | $(PSQL)
+
+# Sends the sample request from the task to the running system (make up) and
+# prints the balances. After make reset they match the table on page 4.
+sample:
+	examples/sample.sh
