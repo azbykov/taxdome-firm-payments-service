@@ -38,6 +38,8 @@ firms = Table(
     Column("balance_cents", Integer, nullable=False),
     Column("uuid", Text, nullable=False, unique=True),
     CheckConstraint("balance_cents >= 0", name="balance_cents"),
+    # Canonical lower case form: the service compares uuids with a plain "=".
+    CheckConstraint("uuid = uuid::uuid::text", name="uuid"),
 )
 
 payments = Table(

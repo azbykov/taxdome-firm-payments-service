@@ -39,6 +39,10 @@ def run_sql(engine: Engine, *files: Path) -> None:
             conn.exec_driver_sql(f.read_text())
 
 
+def uid(n: int) -> str:
+    return f"00000000-0000-4000-8000-{n:012d}"
+
+
 def insert_firm(engine: Engine, uuid: str) -> int:
     with engine.begin() as conn:
         return conn.execute(
@@ -53,7 +57,7 @@ def test_seed_creates_pdf_firms(clean_db: Engine):
 
 
 def test_next_firm_gets_id_4(clean_db: Engine):
-    assert insert_firm(clean_db, "new") == 4
+    assert insert_firm(clean_db, uid(1)) == 4
 
 
 def test_reseed_keeps_changed_balances_payments_and_added_firms(clean_db: Engine):
@@ -66,7 +70,7 @@ def test_reseed_keeps_changed_balances_payments_and_added_firms(clean_db: Engine
                 "VALUES (1, 2, 100, 'kept')"
             )
         )
-    added_id = insert_firm(clean_db, "added")
+    added_id = insert_firm(clean_db, uid(1))
     before = firms(clean_db)
 
     run_sql(clean_db, SEED_FILE)
@@ -76,20 +80,20 @@ def test_reseed_keeps_changed_balances_payments_and_added_firms(clean_db: Engine
         (1, "Pinecrest CPA Group", 4_999_900, "3f1c9a2e-7b4d-4c1e-9a55-2d8e6f0b7c41"),
         (2, "Lopez Bookkeeping", 50_100, "8b2e4c71-0d3a-4f6e-b1c9-5a7d2e9f4c10"),
     ]
-    assert (added_id, "New", 0, "added") in firms(clean_db)
+    assert (added_id, "New", 0, uid(1)) in firms(clean_db)
     assert payments(clean_db) == [(1, 2, 100, "kept")]
 
 
 def test_reseed_does_not_move_sequence_back(clean_db: Engine):
-    assert insert_firm(clean_db, "a") == 4
-    assert insert_firm(clean_db, "b") == 5
+    assert insert_firm(clean_db, uid(1)) == 4
+    assert insert_firm(clean_db, uid(2)) == 5
     with clean_db.begin() as conn:
         conn.execute(text("DELETE FROM firms WHERE id IN (4, 5)"))
 
     run_sql(clean_db, SEED_FILE)
 
     # max(id) is 3 again, but ids 4 and 5 were already handed out.
-    assert insert_firm(clean_db, "c") == 6
+    assert insert_firm(clean_db, uid(3)) == 6
 
 
 def test_reseed_adds_missing_demo_firm(clean_db: Engine):
@@ -114,13 +118,13 @@ def test_reset_restores_pdf_state(clean_db: Engine):
                 "VALUES (1, 2, 100, 'x')"
             )
         )
-    insert_firm(clean_db, "extra")
+    insert_firm(clean_db, uid(1))
 
     run_sql(clean_db, RESET_FILE, SEED_FILE)
 
     assert firms(clean_db) == PDF_FIRMS
     assert payments(clean_db) == []
-    assert insert_firm(clean_db, "new") == 4
+    assert insert_firm(clean_db, uid(1)) == 4
 
 
 def test_reset_forgets_idempotency_keys(clean_db: Engine):

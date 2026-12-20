@@ -28,9 +28,11 @@ def upgrade() -> None:
             "created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False
         ),
         sa.PrimaryKeyConstraint("key", name="idempotency_keys_pkey"),
-        sa.CheckConstraint("char_length(key) BETWEEN 1 AND 255", name="idempotency_keys_key_check"),
         sa.CheckConstraint(
-            "octet_length(request_hash) = 32", name="idempotency_keys_request_hash_check"
+            "char_length(key) BETWEEN 1 AND 255", name=op.f("idempotency_keys_key_check")
+        ),
+        sa.CheckConstraint(
+            "octet_length(request_hash) = 32", name=op.f("idempotency_keys_request_hash_check")
         ),
     )
 

@@ -47,7 +47,7 @@ def test_0002_downgrade_drops_only_idempotency_keys(empty_db: URL):
     engine = create_engine(empty_db, poolclass=pool.NullPool)
     try:
         with engine.begin() as conn:
-            conn.execute(text("INSERT INTO firms (name, balance_cents, uuid) VALUES ('A', 10, 'a')"))
+            conn.execute(text("INSERT INTO firms (name, balance_cents, uuid) VALUES ('A', 10, '00000000-0000-4000-8000-000000000001')"))
             conn.execute(text("INSERT INTO idempotency_keys (key, request_hash) VALUES ('k', decode(repeat('00', 32), 'hex'))"))
         dbutil.downgrade(empty_db, "0001")
         assert table_names(empty_db) == {"alembic_version", "firms", "payments"}

@@ -23,7 +23,8 @@ def upgrade() -> None:
         sa.Column("uuid", sa.Text(), nullable=False),
         sa.PrimaryKeyConstraint("id", name="firms_pkey"),
         sa.UniqueConstraint("uuid", name="firms_uuid_key"),
-        sa.CheckConstraint("balance_cents >= 0", name="firms_balance_cents_check"),
+        sa.CheckConstraint("balance_cents >= 0", name=op.f("firms_balance_cents_check")),
+        sa.CheckConstraint("uuid = uuid::uuid::text", name=op.f("firms_uuid_check")),
     )
     op.create_table(
         "payments",
@@ -35,7 +36,7 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("id", name="payments_pkey"),
         sa.ForeignKeyConstraint(["payer_firm_id"], ["firms.id"], name="payments_payer_firm_id_fkey"),
         sa.ForeignKeyConstraint(["payee_firm_id"], ["firms.id"], name="payments_payee_firm_id_fkey"),
-        sa.CheckConstraint("amount_cents > 0", name="payments_amount_cents_check"),
+        sa.CheckConstraint("amount_cents > 0", name=op.f("payments_amount_cents_check")),
     )
     op.create_index("payments_payer_firm_id_idx", "payments", ["payer_firm_id"])
     op.create_index("payments_payee_firm_id_idx", "payments", ["payee_firm_id"])
