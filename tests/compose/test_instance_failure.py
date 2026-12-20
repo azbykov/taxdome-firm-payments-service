@@ -3,12 +3,10 @@ and a client retry is served by the other instance."""
 
 import random
 import threading
-import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
-import pytest
 
 from tests.compose.conftest import compose
 from tests.compose.helpers import P, L, UUID_BY_ID, balances, body, now, requests_per_instance
@@ -22,22 +20,6 @@ def random_batch(rng: random.Random, i: int) -> dict:
         *[(UUID_BY_ID[rng.choice(payees)], f"{rng.randint(1, 300)}.{rng.randint(0, 99):02d}") for _ in range(rng.randint(1, 5))],
         description=f"tc149-{i}",  # tells the rows of one batch apart
     )
-
-
-@pytest.fixture
-def restore_app1(http):
-    yield
-    compose("up", "-d", "--wait", "app1")
-    # nginx keeps a failed server out of rotation for a while (fail_timeout);
-    # wait until it sends requests to app1 again, so later tests see both.
-    since = now()
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        http.get("/__probe")
-        if '"path": "/__probe"' in compose("logs", "--no-log-prefix", "--since", since, "app1"):
-            return
-        time.sleep(0.2)
-    pytest.fail("nginx did not route to app1 again")
 
 
 def test_killing_an_instance_under_load(http, db, restore_app1):

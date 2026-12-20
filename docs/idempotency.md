@@ -402,7 +402,7 @@ except Exception as exc:
 | I‑07 | Дедлоки | `tests/integration/test_retries.py` | AT‑16, AT‑16a зелёные; число попыток и паузы не изменились |
 | I‑08 | Конкурентность на двух движках с барьером (раздел 5.1) | `tests/concurrency/test_idempotency_race.py`, `tests/concurrency/helpers.py` (`submit` с ключом, `HoldAfterKey`, ожидание по `pg_stat_activity`) | AT‑12, AT‑12a, AT‑13…AT‑15 зелёные; в тестах нет `sleep`; три мутации из 5.1 краснят тесты (не коммитятся) |
 | I‑09 | Лог запроса: поле `idempotency` = `none` / `new` / `replayed` / `conflict`; сам ключ не логируется | `app/request_log.py`, `tests/integration/test_logging.py` | Тест на каждое значение поля зелёный |
-| I‑10 | Compose: S с ключом через nginx, параллельный повтор; `make sample` без изменений | `tests/compose/test_idempotency.py`, при желании `examples/sample.sh` (необязательная переменная `IDEMPOTENCY_KEY`) | AT‑1 и AT‑20 зелёные на `make test-compose` |
+| I‑10 | Compose: S с ключом через nginx, повтор на другом экземпляре, 409 и повтор заголовка через nginx, параллельный повтор, повторная отправка с ключом после гибели экземпляра; `make sample` без ключа без изменений, `IDEMPOTENCY_KEY=… make sample` | `tests/compose/test_idempotency.py`, при желании `examples/sample.sh` (необязательная переменная `IDEMPOTENCY_KEY`) | AT‑1 и AT‑20 зелёные на `make test-compose` |
 | I‑11 | README: API, таблица ошибок, два вида неудачи, Assumptions («No idempotency» заменить), Possible improvements (убрать пункт), срок хранения ключей | `README.md` | Пример из задачи в README не изменился; описаны 201 + replayed, 409, 400 и правило «отказы не запоминаются» |
 
 Каждый шаг — отдельный коммит, как T00–T22.

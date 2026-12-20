@@ -20,7 +20,7 @@ def test_sample_gives_the_pdf_table(db):
 
 
 def test_sample_again_is_applied_again(db):
-    """TC-203: no idempotency, the second run moves the money again."""
+    """TC-203: without an Idempotency-Key the second run moves the money again."""
     assert run_sample().returncode == 0
     result = run_sample()
     assert result.returncode == 0, result.stderr

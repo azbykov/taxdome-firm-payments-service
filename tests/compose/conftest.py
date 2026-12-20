@@ -6,7 +6,9 @@ of the `payments` database to the PDF state.
 
 import os
 import subprocess
+import time
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -48,3 +50,20 @@ def http(db) -> Iterator[httpx.Client]:
     # Longer than nginx's proxy_read_timeout (30 s), so nginx answers first.
     with httpx.Client(base_url=BASE_URL, timeout=60, limits=limits) as client:
         yield client
+
+
+@pytest.fixture
+def restore_app1(http):
+    """For tests that kill app1: start it again and wait until nginx routes to it."""
+    yield
+    compose("up", "-d", "--wait", "app1")
+    # nginx keeps a failed server out of rotation for a while (fail_timeout);
+    # wait until it sends requests to app1 again, so later tests see both.
+    since = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        http.get("/__probe")
+        if '"path": "/__probe"' in compose("logs", "--no-log-prefix", "--since", since, "app1"):
+            return
+        time.sleep(0.2)
+    pytest.fail("nginx did not route to app1 again")
