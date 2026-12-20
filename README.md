@@ -46,8 +46,12 @@ Balances:
 ```
 
 `make reset` puts the demo data back to the state in the task; running
-`make sample` again applies the batch again (see "Assumptions": there is no
-idempotency).
+`make sample` again applies the batch again, because the sample request has no
+`Idempotency-Key`. With one, the second run is a replay and changes nothing:
+
+```bash
+IDEMPOTENCY_KEY=sample-1 make sample
+```
 
 | Command | What it does |
 |---|---|
@@ -55,8 +59,8 @@ idempotency).
 | `make clean` | stop the system and delete the database volume |
 | `make logs` | follow the request logs of both instances |
 | `make seed` | add missing demo firms, keep existing data |
-| `make reset` | delete all firms and payments, then seed the task's state |
-| `make sample` | send `examples/sample_request.json`, print the balances |
+| `make reset` | delete all firms, payments and idempotency keys, then seed the task's state |
+| `make sample` | send `examples/sample_request.json`, print the balances (`IDEMPOTENCY_KEY=...` adds the header) |
 
 ## Verify it
 
@@ -72,7 +76,7 @@ make db-up
 make test
 ```
 
-`make test` runs about 450 unit, integration and concurrency tests against the
+`make test` runs about 610 unit, integration and concurrency tests against the
 PostgreSQL from compose. Each test session creates its own throwaway database
 (`payments_test_<random>`), migrates it with Alembic, and drops it at the end;
 the `payments` database is not touched.
@@ -82,10 +86,10 @@ nginx against both instances. **It resets the demo data in `payments`.**
 
 | Folder | What it covers |
 |---|---|
-| `tests/unit` | amount parsing, schema validation, aggregation, error mapping, settings |
-| `tests/integration` | HTTP contract, transaction, rollback on a failed step, timeouts, deadlock retries, unknown COMMIT outcome, request log |
-| `tests/concurrency` | real parallel transactions on two engines (two "instances"): double spend, opposite and cyclic transfers, random load |
-| `tests/compose` | through nginx: requests reach both instances, 100 parallel requests, one instance killed under load, `make sample` |
+| `tests/unit` | amount parsing, schema validation, aggregation, error mapping, settings, `Idempotency-Key` format, request fingerprint |
+| `tests/integration` | HTTP contract, transaction, rollback on a failed step, timeouts, deadlock retries, unknown COMMIT outcome, request log, `Idempotency-Key` (replay, conflict, no COMMIT on a replay) |
+| `tests/concurrency` | real parallel transactions on two engines (two "instances"): double spend, opposite and cyclic transfers, random load, two requests racing on one key |
+| `tests/compose` | through nginx: requests reach both instances, 100 parallel requests, one instance killed under load (also with keys and resends), `make sample` |
 
 The guarantees that the database provides (locking, rollback) were also checked
 by mutation: break the mechanism on purpose (drop `FOR UPDATE`, lock the payer
@@ -99,6 +103,7 @@ tests go red. None of those changes is committed.
 ```
 POST /bulk_payments
 Content-Type: application/json
+Idempotency-Key: 8e03978e-40d5-43e8-bc93-6894a57f9324     (optional)
 
 {
   "payer_firm_uuid": "3f1c9a2e-7b4d-4c1e-9a55-2d8e6f0b7c41",
@@ -108,7 +113,9 @@ Content-Type: application/json
 }
 ```
 
-On success: `201 Created` with an empty body, sent only after COMMIT.
+On success: `201 Created` with an empty body, sent only after COMMIT. A replay
+of a request with the same `Idempotency-Key` gets the same answer plus
+`Idempotent-Replayed: true` (see below).
 Errors have the body
 `{"error": {"code": "...", "message": "...", "details": [...]}}`
 (`details` only for field errors, with the path of each field). Balances are
@@ -125,16 +132,18 @@ A failed request ends in one of two ways, and the client must tell them apart:
   full or not at all, never in part. A test covers both sides: COMMIT went
   through and only the answer was lost, and COMMIT never happened. The same
   applies when the answer does not come from the service at all: nginx 502 or
-  504 because an instance died mid-request, or a client-side timeout. **Do not
-  resend such a batch blindly**: check the balances or the payments first, since
-  a resend pays twice if the first one went through (there is no idempotency
-  key yet, see "Possible improvements").
+  504 because an instance died mid-request, or a client-side timeout. **Without
+  an `Idempotency-Key`, do not resend such a batch blindly**: check the balances
+  or the payments first, since a resend pays twice if the first one went
+  through. **With a key, resend the same request with the same key**: if the
+  batch was applied you get the replay, otherwise it is applied now.
 
 The first check that fails decides the answer:
 
 | Status | `code` | When | Changed? |
 |---|---|---|---|
 | 415 | `unsupported_media_type` | `Content-Type` is not `application/json`, optionally with `charset=utf-8` (case does not matter) | no |
+| 400 | `invalid_idempotency_key` | `Idempotency-Key` is sent but empty, longer than 255 characters, has other characters than `A-Z a-z 0-9 - _ . : ~ + / =`, or is sent twice | no |
 | 413 | `payload_too_large` | the body is over 1 MiB (counted while reading, not from `Content-Length`) | no |
 | 400 | `invalid_json` | not valid UTF-8 JSON (`NaN`/`Infinity` included) | no |
 | 422 | `validation_error` | wrong shape, unknown fields, 0 or more than 1000 payments, bad UUID, `description` over 1000 characters or with NUL, bad `amount` format, zero amount | no |
@@ -142,7 +151,8 @@ The first check that fails decides the answer:
 | 422 | `self_payment` | the payer is also a payee | no |
 | 422 | `unknown_firm` | the payer or a payee does not exist | no (rolled back) |
 | 422 | `insufficient_funds` | the payer's balance does not cover the whole batch | no (rolled back) |
-| 503 | `service_unavailable` | no free database connection within 2 s (`DB_POOL_TIMEOUT_MS`), lock wait over 2 s, statement over 5 s, deadlock still there after 4 attempts, or the database is unreachable before COMMIT | no (rolled back or never started) |
+| 409 | `idempotency_key_reused` | the `Idempotency-Key` was already used for a different batch | no |
+| 503 | `service_unavailable` | no free database connection within 2 s (`DB_POOL_TIMEOUT_MS`), lock wait over 2 s (also for a key held by a parallel request), statement over 5 s, deadlock still there after 4 attempts, or the database is unreachable before COMMIT | no (rolled back or never started) |
 | 500 | `internal_error` | any other error before COMMIT; the traceback goes only to the log | no (rolled back) |
 | 500 | `commit_outcome_unknown` | the connection failed during COMMIT | **unknown**: all or nothing |
 
@@ -151,6 +161,36 @@ The first check that fails decides the answer:
 and JSON numbers are rejected. It is turned into integer cents without floats.
 UUIDs must have dashes and are lower-cased before use.
 
+### Idempotency-Key
+
+The header is optional; without it nothing changes. With it, the client can
+resend a request whose answer it lost and be sure the batch is applied once.
+
+* **Format.** 1 to 255 characters from `A-Z a-z 0-9 - _ . : ~ + / =`, case
+  matters; a UUID is a good choice. The quoted form of the IETF draft
+  (`"abc"`) means the same key as `abc`. One key is unique across the whole
+  service, not per payer.
+* **Same key, same batch,** after the first one was committed: `201`, empty
+  body, `Idempotent-Replayed: true`. Nothing is written and the balances are
+  not checked again, so the replay works even if the payer could not afford
+  the batch any more.
+* **Same key, other batch:** `409 idempotency_key_reused`. Batches are
+  compared after validation: the payer, then every payment in order as
+  (payee, cents, description). `"300"` and `"300.00"` are the same, UUID case
+  and JSON formatting do not matter; the order of payments and the exact
+  descriptions do.
+* **Only committed batches keep their key.** A rejected request (any 4xx, 503
+  or 500 before COMMIT) rolls the key back with everything else, so the same
+  key can be sent again and is checked afresh.
+* **A parallel request with the same key** waits until the first one ends: it
+  replays after a COMMIT, or runs the batch itself after a ROLLBACK. If it
+  waits longer than 2 s, it gets 503 and can resend.
+* Keys are kept indefinitely (table `idempotency_keys`, 32-byte SHA-256 of the
+  batch per key).
+
+The full design, with the SQL and every failure case, is in
+[`docs/idempotency.md`](docs/idempotency.md).
+
 ### Request path
 
 1. Content-Type, size, JSON, schema, amounts: all without the database.
@@ -158,6 +198,9 @@ UUIDs must have dashes and are lower-cased before use.
    Credits are summed per payee (a payee may appear more than once).
 3. One transaction (`app/service.py`):
    1. `SET LOCAL lock_timeout = 2s`, `SET LOCAL statement_timeout = 5s`.
+   1. With a key only: `INSERT INTO idempotency_keys ... ON CONFLICT DO NOTHING`.
+      If the key is committed already, read its fingerprint, `ROLLBACK`
+      (no COMMIT) and answer the replay or 409.
    2. **One** `SELECT id, uuid, balance_cents FROM firms WHERE uuid IN (...)
       ORDER BY id FOR UPDATE` locks the payer and all payees.
    3. Checks on the locked rows: every firm exists, the payer can pay, no payee
@@ -165,7 +208,7 @@ UUIDs must have dashes and are lower-cased before use.
    4. One multi-row `INSERT` into `payments`, then relative updates:
       `balance_cents = balance_cents - total` for the payer, `+ credit` for each
       payee in ascending id order.
-   5. COMMIT, then 201.
+   5. COMMIT (the key row included), then 201.
 
 ### Why it is safe with several instances
 
@@ -191,6 +234,14 @@ UUIDs must have dashes and are lower-cased before use.
 * **Unknown COMMIT outcome.** If the connection breaks during COMMIT the service
   cannot know whether the batch was applied, and says so (500
   `commit_outcome_unknown`) rather than inviting a retry that could pay twice.
+* **One batch per key across instances.** The key row is inserted first, before
+  the firm rows are locked, and committed with the payments. Another
+  transaction inserting the same key waits on the unique index until the
+  first one ends; PostgreSQL then tells it whether the first committed (it
+  replays) or rolled back (it runs the batch). A waiting transaction holds no
+  locks, so this adds no deadlock. A test holds the first transaction right
+  after its key INSERT and releases it only when PostgreSQL shows the second
+  one waiting for it (`tests/concurrency/test_idempotency_race.py`).
 * **nginx** never re-sends a POST to the other instance once it has been sent
   (`proxy_next_upstream error timeout`, no `non_idempotent`). If an instance
   dies mid-request the client gets 502 or 504, and the batch is either fully
@@ -200,8 +251,10 @@ UUIDs must have dashes and are lower-cased before use.
 
 One JSON line per request on stdout (logger `app.requests`): status, error code,
 payer UUID, number of payments, total in cents, time inside transactions,
-number of attempts, request duration. The body and descriptions are never
-logged, and the engine hides bound parameters in database error messages.
+number of attempts, request duration, and the `Idempotency-Key` outcome
+(`none`, `new`, `replayed`, `conflict`). The body, descriptions and the key
+itself are never logged, and the engine hides bound parameters in database
+error messages.
 
 ### Layout
 
@@ -209,7 +262,8 @@ logged, and the engine hides bound parameters in database error messages.
 app/
   main.py         create_app(): settings, engine, error handlers, request log
   api.py          the endpoint
-  body.py         Content-Type, 1 MiB limit, strict JSON
+  body.py         Content-Type, Idempotency-Key, 1 MiB limit, strict JSON
+  idempotency.py  Idempotency-Key format, batch fingerprint
   schemas.py      Pydantic models, UUID normalisation, validate_batch()
   money.py        amount string -> integer cents
   service.py      prepare_batch(), process_batch(): the transaction and retries
@@ -218,10 +272,10 @@ app/
   request_log.py  per-request JSON log line
   tables.py       SQLAlchemy Core tables
   config.py       settings from environment variables
-migrations/       Alembic (0001: firms, payments)
+migrations/       Alembic (0001: firms, payments; 0002: idempotency_keys)
 scripts/          seed.sql, reset.sql, apply_sql.py
 examples/         the sample request from the task and sample.sh
-docs/             task, specification, clarifications, architecture, plan, test cases
+docs/             task, specification, clarifications, architecture, plan, test cases, idempotency
 ```
 
 ## Assumptions
@@ -232,8 +286,11 @@ Decisions made where the task leaves room (all of them are in
 * **API.** The path is `POST /bulk_payments`. 201 has an empty body. Errors use
   `{"error": {"code", "message"}}`, plus `details` for field errors.
   No authentication. No `Retry-After`.
-* **No idempotency.** The same request sent twice is applied twice if the payer
-  can afford it. An optional `Idempotency-Key` is the first improvement below.
+* **Idempotency is optional.** Without an `Idempotency-Key` the same request
+  sent twice is applied twice if the payer can afford it. With one, see
+  "Idempotency-Key" above: 409 for a reused key, replays marked with
+  `Idempotent-Replayed: true`, keys unique across the service and kept
+  indefinitely, rejected requests not remembered.
 * **Amounts** are strings, positive, with at most two decimals, and fit in
   `INTEGER` cents (up to $21,474,836.47 per amount, per total and per balance).
 * **Validation.** Unknown fields are rejected. `description` is required, may
@@ -241,7 +298,7 @@ Decisions made where the task leaves room (all of them are in
   payments and a body of at most 1 MiB. Paying yourself is rejected. The same
   payee may appear several times. Overdraft is not allowed.
 * **Schema** as in the task, with the constraints above, and `name` and
-  `description` are `NOT NULL`. No extra tables or columns.
+  `description` are `NOT NULL`. The only extra table is `idempotency_keys`.
 * **Transactions.** One transaction per attempt. Deadlocks are retried, up to
   4 attempts with a 50–100 ms pause. Lock timeout 2 s and statement timeout 5 s
   give 503 without a retry. Any error during COMMIT is reported as an unknown
@@ -281,13 +338,21 @@ Decisions made where the task leaves room (all of them are in
 * **Data did not survive `make down`.** The postgres image keeps its data in an
   anonymous volume, so every new container started empty. A named volume
   (`pgdata`) fixed it; `make clean` deletes it.
+* **`engine.begin()` commits on a normal exit.** The replay branch of an
+  `Idempotency-Key` must end without COMMIT, but returning from inside
+  `engine.begin()` commits. The transaction is now opened explicitly and the
+  replay ends with an explicit `ROLLBACK`; a test checks the statements sent to
+  the database.
+* **Testing a race without sleeps.** The first idea for the two-requests-one-key
+  test was a 50 ms pause. It is replaced by a barrier: the first transaction
+  stops after its key INSERT and is released only when `pg_stat_activity`
+  shows the second one waiting on it.
 
 ## Possible improvements
 
-* **Idempotency.** An optional `Idempotency-Key` header with a
-  `bulk_requests` table written in the same transaction. A repeated key returns
-  the stored answer. This is also what would let a client retry safely after
-  `commit_outcome_unknown`.
+* **Idempotency keys:** a retention period with a cleanup job (the table now
+  grows forever), and keys bound to an authenticated client once there is
+  authentication.
 * **`BIGINT` money columns**, so batches over $21.4M are possible (they are
   rejected with 422 now).
 * **Grouping and audit.** `payments.created_at` and a batch id, so it is
