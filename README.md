@@ -98,6 +98,34 @@ tests go red. None of those changes is committed.
 
 ## The solution
 
+### At a glance
+
+```mermaid
+flowchart LR
+    C[Client] --> N[nginx<br/>round robin]
+    N --> A1[app1]
+    N --> A2[app2]
+    A1 --> DB[(PostgreSQL)]
+    A2 --> DB
+```
+
+How one batch is applied, on whichever instance gets it:
+
+1. **Check the request** without the database: Content-Type, size, JSON,
+   fields, amounts, total, no self payment.
+2. **Begin a transaction and lock the firms.** One `SELECT ... FOR UPDATE`
+   locks the payer and all payees in ascending `id` order. A concurrent batch
+   for the same firms waits here, so two debits can never both see the old
+   balance, and the fixed order rules out lock cycles.
+3. **Check balances, write.** On the locked rows: firms exist, the payer can
+   pay, no payee overflows. Then insert the payments and update the balances.
+4. **`COMMIT` → `201`.** Any error before COMMIT rolls everything back. A
+   deadlock (`40P01`) is retried up to three times (four attempts in all). If
+   the connection breaks during COMMIT itself, the answer is 500
+   `commit_outcome_unknown` (see below).
+
+The rest of this section gives the details.
+
 ### API
 
 ```
@@ -367,8 +395,37 @@ Decisions made where the task leaves room (all of them are in
 * **Health endpoint** on the application. Today the compose health check only
   tests that the port accepts connections.
 
+## How I worked
+
+**Tool:** [Claude Code](https://claude.com/claude-code) (Anthropic), in the
+Claude desktop app, as a pair programmer, with the Claude Opus 5.5 model
+(`claude-opus-5-5`, as recorded in the logs). No other AI tools were used.
+
+* **Before code.** The task was turned into a specification, a list of
+  clarifying questions with the decision on each one, an architecture note, a
+  test-case list and a task-by-task plan (`docs/`). Every decision there was
+  mine; Claude drafted, asked and checked consistency.
+* **Implementation, one task at a time** (T01–T22 in `docs/plan.md`, then the
+  `Idempotency-Key` work I-00–I-11 in `docs/idempotency.md`). For each task
+  Claude wrote the first test from the plan and showed it failing, then the
+  code, ran the whole suite against PostgreSQL and stopped. I reviewed the
+  result, asked for changes where I disagreed (the seed must not wipe data,
+  the Content-Type rules, the Lopez balance in TC-143, the pool timeout, the
+  wording about unknown outcomes, the database volume) and only then approved
+  the commit. Pushing to GitHub I did myself.
+* **Checks Claude ran beyond the tests:** mutation runs for the guarantees the
+  database gives (each change reverted, none committed), three runs in a row of
+  the concurrency tests, and a run of this README from a clean clone.
+
+The history is not squashed: one commit per task, in the order the work was
+done (`git log --oneline`).
+
+**Raw logs:** `docs/ai-logs/` holds the Claude Code session exports as they
+were written, without edits.
+
 ## Two quick questions
 
-**How much time did you spend on this task?** _TODO (Alex)_
+**How much time did you spend on this task?** More than 6h: about 8 hours,
+including breaks.
 
-**How proud are you of your work?** _TODO (Alex)_
+**How proud are you of your work?** Very proud.
