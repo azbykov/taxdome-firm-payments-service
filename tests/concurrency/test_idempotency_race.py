@@ -163,3 +163,42 @@ def test_at15_key_held_longer_than_lock_timeout_is_503(clean_db: Engine, second_
     assert state(clean_db) == (AFTER_SAMPLE, 3, 1)  # only instance 1's batch
     # and a resend from instance 2 now replays
     assert submit(second_engine, SAMPLE, "K") == Outcome("201", 1, replayed=True)
+
+
+# --- Keys are scoped to the payer ---------------------------------------------------
+
+
+def test_same_key_of_another_payer_does_not_wait(clean_db: Engine, second_engine: Engine, hold):
+    """P holds its uncommitted key K; L's request with K is a different key and goes through at once."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        f1 = pool.submit(submit, clean_db, SAMPLE, "K")
+        try:
+            assert hold.claimed.wait(5), "instance 1 never claimed its key"
+            o2 = submit(second_engine, one(L, N, "1"), "K", lock_timeout_ms=500)  # would 503 if it waited
+        finally:
+            hold.release.set()
+        o1 = f1.result(10)
+
+    assert o2 == Outcome("201", 1, replayed=False)
+    assert o1 == Outcome("201", 1, replayed=False)
+    assert state(clean_db) == ({1: 3_674_875, 2: 170_075 - 100, 3: 1_405_050 + 100}, 4, 2)
+
+
+def test_one_payer_many_keys_in_parallel_no_deadlock(clean_db: Engine, second_engine: Engine):
+    """Keyed batches of one payer, all at once, on two instances: one attempt each.
+
+    Guards the lock order: the key INSERT must take no lock on the payer's firm
+    row (a foreign key check would take FOR KEY SHARE, and two such holders then
+    deadlock on their FOR UPDATE).
+    """
+    from tests.concurrency.helpers import run_together
+
+    engines = [clean_db, second_engine] * 20
+    tasks = [lambda e=e, i=i: submit(e, one(P, L if i % 2 else N, "1"), f"K{i}") for i, e in enumerate(engines)]
+    outcomes = run_together(tasks)
+
+    assert {o.code for o in outcomes} == {"201"}
+    assert {o.attempts for o in outcomes} == {1}
+    assert state(clean_db)[1:] == (40, 40)

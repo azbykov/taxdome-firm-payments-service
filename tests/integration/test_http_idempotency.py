@@ -117,7 +117,6 @@ def changed_amount() -> dict:
     [
         pytest.param(changed_amount(), id="AT-6 changed amount"),
         pytest.param({**SAMPLE, "payments": SAMPLE["payments"][::-1]}, id="AT-6a reordered"),
-        pytest.param(one(L, N, "1"), id="AT-6b other payer"),
     ],
 )
 def test_at6_same_key_other_batch_is_409(client: TestClient, clean_db: Engine, other: dict):
@@ -233,3 +232,11 @@ def test_commit_outcome_unknown_message_mentions_the_key():
     from app.errors import CommitOutcomeUnknown
 
     assert "Idempotency-Key" in CommitOutcomeUnknown().message
+
+
+def test_at6b_same_key_for_another_payer_is_201(client: TestClient, clean_db: Engine):
+    """Keys are scoped to the payer: L may use the key P already used."""
+    assert_created(post(client, SAMPLE, key="K"), replayed=False)
+    assert_created(post(client, one(L, N, "1"), key="K"), replayed=False)
+    assert_created(post(client, one(L, N, "1"), key="K"), replayed=True)
+    assert_error(post(client, one(L, N, "2"), key="K"), 409, "idempotency_key_reused")

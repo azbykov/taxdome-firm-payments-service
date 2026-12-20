@@ -158,7 +158,7 @@ def test_check_constraint_names(clean_db: Engine):
     }
     assert names == {
         "firms": ["firms_balance_cents_check", "firms_uuid_check"],
-        "payments": ["payments_amount_cents_check"],
+        "payments": ["payments_amount_cents_check", "payments_payer_payee_check"],
         "idempotency_keys": ["idempotency_keys_key_check", "idempotency_keys_request_hash_check"],
     }
 
@@ -187,16 +187,17 @@ def test_snapshot_reads_schema(clean_db: Engine, two_firms):
 HASH = bytes(32)
 
 
-def insert_key(conn: Connection, key="k", request_hash: bytes | None = HASH) -> None:
+def insert_key(conn: Connection, key="k", request_hash: bytes | None = HASH, payer: int = 1) -> None:
     conn.execute(
-        text("INSERT INTO idempotency_keys (key, request_hash) VALUES (:k, :h)"),
-        {"k": key, "h": request_hash},
+        text("INSERT INTO idempotency_keys (payer_firm_id, key, request_hash) VALUES (:p, :k, :h)"),
+        {"p": payer, "k": key, "h": request_hash},
     )
 
 
 def test_idempotency_keys_column_types(clean_db: Engine):
     columns = {c["name"]: c for c in inspect(clean_db).get_columns("idempotency_keys")}
     assert {name: str(c["type"]) for name, c in columns.items()} == {
+        "payer_firm_id": "INTEGER",
         "key": "TEXT",
         "request_hash": "BYTEA",
         "created_at": "TIMESTAMP",
@@ -208,7 +209,9 @@ def test_idempotency_keys_column_types(clean_db: Engine):
 def test_idempotency_keys_primary_key_and_no_other_indexes(clean_db: Engine):
     insp = inspect(clean_db)
     pk = insp.get_pk_constraint("idempotency_keys")
-    assert (pk["name"], pk["constrained_columns"]) == ("idempotency_keys_pkey", ["key"])
+    assert (pk["name"], pk["constrained_columns"]) == ("idempotency_keys_pkey", ["payer_firm_id", "key"])
+    # No foreign key to firms on purpose: its check would lock the payer's row (migration 0003).
+    assert insp.get_foreign_keys("idempotency_keys") == []
     assert insp.get_indexes("idempotency_keys") == []  # no created_at index without a cleanup (Q-IDEM-7)
 
 
@@ -216,6 +219,12 @@ def test_duplicate_key_rejected(clean_db: Engine):
     with clean_db.begin() as conn:
         insert_key(conn, "same")
     assert_rejected(clean_db, lambda c: insert_key(c, "same"), "idempotency_keys_pkey")
+
+
+def test_same_key_for_two_payers_allowed(clean_db: Engine):
+    with clean_db.begin() as conn:
+        insert_key(conn, "same", payer=1)
+        insert_key(conn, "same", payer=2)
 
 
 def test_keys_are_case_sensitive(clean_db: Engine):
@@ -242,9 +251,9 @@ def test_request_hash_must_be_32_bytes(clean_db: Engine, size: int):
     )
 
 
-@pytest.mark.parametrize("column", ["key", "request_hash"])
+@pytest.mark.parametrize("column", ["payer_firm_id", "key", "request_hash"])
 def test_idempotency_key_columns_not_null(clean_db: Engine, column: str):
-    values = {"key": "'k'", "request_hash": "decode(repeat('00', 32), 'hex')"} | {column: "NULL"}
+    values = {"payer_firm_id": "1", "key": "'k'", "request_hash": "decode(repeat('00', 32), 'hex')"} | {column: "NULL"}
     sql = f"INSERT INTO idempotency_keys ({', '.join(values)}) VALUES ({', '.join(values.values())})"
     with pytest.raises(IntegrityError, match="not-null"), clean_db.begin() as conn:
         conn.execute(text(sql))
@@ -257,3 +266,8 @@ def test_created_at_defaults_to_transaction_time(clean_db: Engine):
             text("SELECT now(), created_at FROM idempotency_keys WHERE key = 'k'")
         ).one()
     assert created == now
+
+
+def test_payment_to_self_rejected_by_the_database(clean_db: Engine):
+    """The database backs up the self_payment check of the service."""
+    assert_rejected(clean_db, lambda c: insert_payment(c, 1, 1, amount=1), "payments_payer_payee_check")

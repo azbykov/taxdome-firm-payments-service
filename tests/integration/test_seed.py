@@ -131,7 +131,7 @@ def test_reset_forgets_idempotency_keys(clean_db: Engine):
     """After make reset a request with an old key must run again, not be answered as a replay."""
     with clean_db.begin() as conn:
         conn.execute(
-            text("INSERT INTO idempotency_keys (key, request_hash) VALUES ('k', decode(repeat('00', 32), 'hex'))")
+            text("INSERT INTO idempotency_keys (payer_firm_id, key, request_hash) VALUES (1, 'k', decode(repeat('00', 32), 'hex'))")
         )
 
     run_sql(clean_db, RESET_FILE, SEED_FILE)

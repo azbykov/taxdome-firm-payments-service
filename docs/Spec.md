@@ -21,7 +21,7 @@
 | Q‑API‑2 Ответ 201 | Пустое тело, только после COMMIT | FR‑5 |
 | Q‑API‑3 Тело ошибки | `{"error":{"code","message"}}`, для полей — `details` с путями; балансы не раскрываются | FR‑4, §5 |
 | Q‑API‑4 Идемпотентность | Необязательный `Idempotency-Key`; без него повтор проводится заново | FR‑10, FR‑11 |
-| Q‑IDEM‑1…8 Ключ идемпотентности | Конфликт → 409; ключ уникален на весь сервис; `[A-Za-z0-9._:~+/=-]{1,255}`, неверный → 400; порядок позиций значим, `"300"` = `"300.00"`; повтор → 201 + `Idempotent-Replayed: true`; ключ занят > 2 с → 503; хранение бессрочно; сохраняются только успешные пакеты | FR‑11, §3, §5, §6.1 |
+| Q‑IDEM‑1…8 Ключ идемпотентности | Конфликт → 409; ключ уникален в паре (плательщик, ключ) — пересмотрено 2026‑12‑21; `[A-Za-z0-9._:~+/=-]{1,255}`, неверный → 400; порядок позиций значим, `"300"` = `"300.00"`; повтор → 201 + `Idempotent-Replayed: true`; ключ занят > 2 с → 503; хранение бессрочно; сохраняются только успешные пакеты | FR‑11, §3, §5, §6.1 |
 | Q‑API‑6 `Retry-After` | Не добавляем | §5 |
 | Q‑VAL‑2 `amount` | fullmatch, ASCII; формат → 422 `validation_error`; целая часть > 8 цифр → 422 `amount_out_of_range` до преобразования; ≤ 8 цифр — точное сравнение центов с 2 147 483 647 | FR‑7 |
 | Q‑VAL‑3…6 Валидация | `amount` только строкой; 1…1000 платежей; лишние поля → 422; UUID с дефисами, нижний регистр; `description` обязательна, ≤ 1000, без NUL | FR‑6 |
@@ -144,11 +144,11 @@
 ### FR‑11. Необязательный `Idempotency-Key`
 Выведено (BL‑1, решения Q‑IDEM‑1…8 от 2026-12-20). Полная спецификация — [`idempotency.md`](idempotency.md).
 - Заголовок необязательный. Формат `[A-Za-z0-9._:~+/=-]{1,255}`, регистр значим, форма в кавычках (`"abc"`) принимается; неверный ключ → 400 `invalid_idempotency_key`.
-- Ключ уникален на весь сервис и закрепляется за пакетом **только после успешного COMMIT**: строка ключа пишется в той же транзакции, что платежи и балансы.
+- ✅ (2026‑12‑21, пересмотр Q‑IDEM‑2) Ключ уникален **в паре (плательщик, ключ)**: разные плательщики могут независимо использовать одно значение ключа, и чужой ключ не даёт ни 409, ни ожидания. Ключ закрепляется за пакетом **только после успешного COMMIT**: строка ключа пишется в той же транзакции, что платежи и балансы.
 - Повтор с тем же ключом и тем же пакетом → `201`, пустое тело, `Idempotent-Replayed: true`; ни одной новой записи, балансы не меняются, баланс плательщика не проверяется заново.
 - Тот же ключ с другим пакетом → 409 `idempotency_key_reused`. Пакеты сравниваются после валидации: плательщик и позиции в порядке запроса (получатель, центы, `description`); `"300"` = `"300.00"`, регистр UUID и форматирование JSON не важны.
 - Отказ (4xx, 503, 500 до COMMIT) ключ не сохраняет: повтор с тем же ключом проверяется заново.
-- Параллельный запрос с тем же ключом ждёт окончания первого; дольше `lock_timeout` → 503.
+- Параллельный запрос того же плательщика с тем же ключом ждёт окончания первого; дольше `lock_timeout` → 503.
 - После 500 `commit_outcome_unknown`, 502/504 или тайм‑аута клиент может безопасно повторить тот же запрос с тем же ключом.
 - Ключи хранятся бессрочно.
 
@@ -236,6 +236,7 @@ payments(id INTEGER PK, payer_firm_id INTEGER, payee_firm_id INTEGER,
 - `firms.uuid` — `UNIQUE NOT NULL` (по нему ищем).
 - `payments.payer_firm_id`, `payee_firm_id` — `FOREIGN KEY → firms(id)`.
 - `CHECK (amount_cents > 0)`; `CHECK (balance_cents >= 0)` — страховка на уровне БД от ухода в минус.
+- ✅ (2026‑12‑21) `CONSTRAINT payments_payer_payee_check CHECK (payer_firm_id <> payee_firm_id)` — страховка за 422 `self_payment` (миграция `0003`).
 - Индексы на `payments(payer_firm_id)`, `payments(payee_firm_id)`.
 - Автоинкремент `id` в обеих таблицах.
 - ✅ `name`, `description`, а также все остальные колонки — `NOT NULL`; пустая строка в `description` допустима.
@@ -245,9 +246,11 @@ payments(id INTEGER PK, payer_firm_id INTEGER, payee_firm_id INTEGER,
 ✅ Исключение из Q‑DB‑1 (Q‑IDEM‑8): таблица ключей идемпотентности.
 
 ```
-idempotency_keys(key TEXT PK CHECK (char_length(key) BETWEEN 1 AND 255),
+idempotency_keys(payer_firm_id INTEGER NOT NULL,   -- без FK, см. architecture §7.3
+                 key TEXT NOT NULL CHECK (char_length(key) BETWEEN 1 AND 255),
                  request_hash BYTEA NOT NULL CHECK (octet_length(request_hash) = 32),
-                 created_at TIMESTAMPTZ NOT NULL DEFAULT now())
+                 created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                 PRIMARY KEY (payer_firm_id, key))
 ```
 
 ### 6.2. При успехе (одна транзакция)
@@ -257,7 +260,7 @@ idempotency_keys(key TEXT PK CHECK (char_length(key) BETWEEN 1 AND 255),
 | `payments` | `INSERT` N строк (N = длина `payments[]`) без `RETURNING`, `payer_firm_id` = id плательщика, `payee_firm_id` = id получателя, `amount_cents`, `description` |
 | `firms` (плательщик) | `UPDATE balance_cents = balance_cents − Σ amount_cents` |
 | `firms` (каждый уникальный получатель) | `UPDATE balance_cents = balance_cents + Σ amount_cents по этому получателю` |
-| `idempotency_keys` (только с ключом) | `INSERT (key, request_hash)` — **первой** командой транзакции, до блокировки фирм |
+| `idempotency_keys` (только с ключом) | `INSERT (payer_firm_id, key, request_hash)` — **первой** командой транзакции, до блокировки фирм |
 
 Инвариант: сумма `balance_cents` по всем фирмам до и после операции **одинакова** (деньги не создаются и не исчезают).
 

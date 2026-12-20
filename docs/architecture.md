@@ -238,10 +238,13 @@ for attempt in range(1, MAX_ATTEMPTS + 1):          # MAX_ATTEMPTS = 4
 
 ```sql
 BEGIN; SET LOCAL lock_timeout …; SET LOCAL statement_timeout …;
--- ① первая команда, до любых блокировок фирм
-INSERT INTO idempotency_keys (key, request_hash) VALUES (:key, :hash)
-ON CONFLICT (key) DO NOTHING RETURNING key;
--- 0 строк → ветка А: SELECT request_hash … WHERE key = :key; ROLLBACK;
+-- ① первая команда, до любых блокировок фирм; ключ — пара (плательщик, ключ)
+INSERT INTO idempotency_keys (payer_firm_id, key, request_hash)
+SELECT (SELECT id FROM firms WHERE uuid = :payer), :key, :hash
+WHERE (SELECT id FROM firms WHERE uuid = :payer) IS NOT NULL
+ON CONFLICT (payer_firm_id, key) DO NOTHING RETURNING key;
+-- 0 строк → ветка А: SELECT request_hash … WHERE payer_firm_id = (…) AND key = :key; ROLLBACK;
+--           строки нет и плательщика нет → 422 unknown_firm
 --           совпал → 201 + Idempotent-Replayed, нет → 409
 -- 1 строка → ветка Б: SELECT … FOR UPDATE, проверки, INSERT payments, UPDATE firms;
 --           COMMIT фиксирует строку ключа вместе с платежами и балансами
@@ -249,7 +252,9 @@ ON CONFLICT (key) DO NOTHING RETURNING key;
 
 - **Исход первого запроса** второй экземпляр узнаёт от PostgreSQL: вставка в уникальный индекс ждёт окончания транзакции, которая вставила тот же ключ. После её COMMIT `DO NOTHING` вернёт 0 строк и новый снимок (READ COMMITTED) увидит строку; после ROLLBACK вставка пройдёт. Статуса «в обработке» нет, ключ не «зависает».
 - **Только READ COMMITTED.** На REPEATABLE READ шаг ① после параллельного COMMIT дал бы `40001`.
-- **Порядок блокировок:** ключ берётся первым, а ожидающая его транзакция не держит ничего, поэтому цикл ожиданий невозможен; §7 (одна блокировка фирм по возрастанию `id`) не меняется.
+- **Область ключа — плательщик** (решение Alex 2026-12-21, пересмотр Q‑IDEM‑2). Первичный ключ `(payer_firm_id, key)`: разные плательщики могут использовать одно и то же значение ключа независимо, и запрос одного плательщика никогда не ждёт ключ другого.
+- **Порядок блокировок:** ключ берётся первым, а ожидающая его транзакция не держит ничего, поэтому цикл ожиданий невозможен; §7 (одна блокировка фирм по возрастанию `id`) не меняется. Id плательщика для строки ключа берётся обычным подзапросом к `firms`, он не блокирует строку.
+- **Без внешнего ключа на `firms`** у `idempotency_keys.payer_firm_id`, намеренно. Проверка FK при вставке ключа взяла бы `FOR KEY SHARE` на строку плательщика **до** `SELECT … FOR UPDATE`. Два пакета одного плательщика с разными ключами держали бы по `KEY SHARE` и ждали бы друг друга на `FOR UPDATE`: deadlock. Тест `test_one_payer_many_keys_in_parallel_no_deadlock` это ловит (с FK он получает 503 после исчерпания повторов). Целостность обеспечивает сервис: id берётся из только что прочитанной строки, а фирмы не удаляются.
 - **Ветка А без COMMIT:** явный `trans.rollback()`; `commit()` в `_attempt` один, после записей. Сбой соединения в ветке А → 503, а не `commit_outcome_unknown`.
 - **Отказы не запоминаются:** любой откат удаляет и строку ключа.
 - **Повтор при deadlock** перезапускает транзакцию вместе с шагом ①; если за паузу другой запрос с тем же ключом зафиксировался, вторая попытка вернёт повтор.
@@ -274,7 +279,8 @@ CREATE TABLE payments (
     payer_firm_id INTEGER NOT NULL REFERENCES firms(id),
     payee_firm_id INTEGER NOT NULL REFERENCES firms(id),
     amount_cents  INTEGER NOT NULL CHECK (amount_cents > 0),
-    description   TEXT    NOT NULL                               -- пустая строка допустима
+    description   TEXT    NOT NULL,                              -- пустая строка допустима
+    CONSTRAINT payments_payer_payee_check CHECK (payer_firm_id <> payee_firm_id)  -- миграция 0003
 );
 
 CREATE INDEX payments_payer_firm_id_idx ON payments (payer_firm_id);
@@ -285,15 +291,21 @@ CREATE INDEX payments_payee_firm_id_idx ON payments (payee_firm_id);
 - ✅ `name`, `description` — `NOT NULL` (Q‑DB‑1); пустая `description` допустима.
 - `uuid` хранится в нижнем регистре; входные uuid нормализуются (Q‑VAL‑6).
 
-**Исключение из Q‑DB‑1 (Q‑IDEM‑8, BL‑1)** — миграция `0002_idempotency_keys`:
+- `payments_payer_payee_check` (миграция `0003`) — страховка за проверкой `self_payment` в сервисе; в обычной работе не срабатывает, потому что сервис отклоняет такой пакет до транзакции.
+
+**Исключение из Q‑DB‑1 (Q‑IDEM‑8, BL‑1)** — миграции `0002_idempotency_keys` и `0003_payer_scoped_keys`:
 
 ```sql
 CREATE TABLE idempotency_keys (
-    key          TEXT        NOT NULL PRIMARY KEY CHECK (char_length(key) BETWEEN 1 AND 255),
-    request_hash BYTEA       NOT NULL CHECK (octet_length(request_hash) = 32),  -- SHA-256 отпечатка
-    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+    payer_firm_id INTEGER     NOT NULL,           -- без FK на firms, см. §7.3
+    key           TEXT        NOT NULL CHECK (char_length(key) BETWEEN 1 AND 255),
+    request_hash  BYTEA       NOT NULL CHECK (octet_length(request_hash) = 32),  -- SHA-256 отпечатка
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT idempotency_keys_pkey PRIMARY KEY (payer_firm_id, key)
 );
 ```
+
+- `0003` удаляет строки, записанные до неё: плательщика для них восстановить нельзя (хранится только хэш). В базе были только тестовые данные; фирмы и платежи миграция не трогает.
 
 - Строка существует только для успешно зафиксированного пакета, поэтому статус и тело ответа не хранятся: ответ всегда «201, пустое тело».
 - Хранение бессрочное (Q‑IDEM‑7); `created_at` оставлен для будущей очистки.

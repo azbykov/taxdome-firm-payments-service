@@ -118,7 +118,11 @@ def test_key_is_claimed_before_the_firms_are_locked(clean_db: Engine, statements
 
 
 def test_repeat_with_same_key_is_a_replay(clean_db: Engine, statements, steps):
-    """AT-4: the second request writes nothing and does not touch the firms."""
+    """AT-4: the second request writes nothing, locks no firm and reads no balance.
+
+    The only access to firms is the plain lookup of the payer's id inside the two
+    key statements (keys are scoped to the payer).
+    """
     run(clean_db, SAMPLE, key="K")
     after_first = state(clean_db)
     statements.clear()
@@ -131,7 +135,8 @@ def test_repeat_with_same_key_is_a_replay(clean_db: Engine, statements, steps):
     assert len(work) == 2
     assert work[0].startswith("INSERT INTO idempotency_keys")
     assert work[1].startswith("SELECT idempotency_keys.request_hash")
-    assert not [s for s in work if "firms" in s or "payments" in s]
+    assert not [s for s in work if "FOR UPDATE" in s or "balance_cents" in s or "payments" in s]
+    assert all("SELECT firms.id \nFROM firms \nWHERE firms.uuid" in s for s in work)
     assert steps == []
     assert state(clean_db) == after_first
 
@@ -166,7 +171,6 @@ def reordered() -> dict:
     [
         pytest.param(changed_amount(), id="AT-6 changed amount"),
         pytest.param(reordered(), id="AT-6a reordered payments"),
-        pytest.param(one(L, N, "1"), id="AT-6b other payer"),
     ],
 )
 def test_same_key_other_batch_is_a_conflict(clean_db: Engine, other: dict):
@@ -256,3 +260,46 @@ def test_keys_are_case_sensitive(clean_db: Engine):
     run(clean_db, one(P, L, "1"), key="k")
     assert run(clean_db, one(P, L, "1"), key="K").replayed is False
     assert state(clean_db)[1] == 2
+
+
+# --- Keys are scoped to the payer: (payer_firm_id, key) -----------------------------
+
+
+def test_same_key_for_another_payer_is_a_new_batch(clean_db: Engine):
+    """AT-6b: two payers may use the same key; each gets its own batch, neither is a replay."""
+    first = run(clean_db, SAMPLE, key="K")
+    second = run(clean_db, one(L, N, "1"), key="K")
+    assert (first.replayed, second.replayed) == (False, False)
+    balances, payments, keys = state(clean_db)
+    assert balances == {1: 3_674_875, 2: 170_075 - 100, 3: 1_405_050 + 100}
+    assert payments == 4
+    assert [k for k, _ in keys] == ["K", "K"]
+
+
+def test_same_key_other_batch_of_the_same_payer_is_still_a_conflict(clean_db: Engine):
+    run(clean_db, SAMPLE, key="K")
+    run(clean_db, one(L, N, "1"), key="K")
+    before = state(clean_db)
+    with pytest.raises(IdempotencyKeyReused):
+        run(clean_db, one(P, L, "1"), key="K")  # P's K is bound to SAMPLE
+    with pytest.raises(IdempotencyKeyReused):
+        run(clean_db, one(L, N, "2"), key="K")  # L's K is bound to its own batch
+    assert run(clean_db, one(L, N, "1"), key="K").replayed is True
+    assert run(clean_db, SAMPLE, key="K").replayed is True
+    assert state(clean_db) == before
+
+
+def test_key_rows_record_the_payer(clean_db: Engine):
+    run(clean_db, SAMPLE, key="K")
+    run(clean_db, one(L, N, "1"), key="K")
+    with clean_db.connect() as conn:
+        rows = conn.execute(text("SELECT payer_firm_id, key FROM idempotency_keys ORDER BY payer_firm_id")).all()
+    assert [tuple(r) for r in rows] == [(1, "K"), (2, "K")]
+
+
+def test_unknown_payer_with_a_key_is_unknown_firm(clean_db: Engine):
+    from app.errors import UnknownFirm
+
+    with pytest.raises(UnknownFirm):
+        run(clean_db, one("00000000-0000-4000-8000-000000000099", N, "1"), key="K")
+    assert state(clean_db)[1:] == (0, [])

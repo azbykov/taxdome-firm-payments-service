@@ -18,6 +18,7 @@ from sqlalchemy import (
     Text,
     text,
 )
+from sqlalchemy.sql.elements import conv
 from sqlalchemy.dialects.postgresql import BYTEA
 
 metadata = MetaData(
@@ -51,16 +52,23 @@ payments = Table(
     Column("amount_cents", Integer, nullable=False),
     Column("description", Text, nullable=False),  # empty string is allowed
     CheckConstraint("amount_cents > 0", name="amount_cents"),
+    # Behind the service's self_payment check (migration 0003).
+    CheckConstraint("payer_firm_id <> payee_firm_id", name=conv("payments_payer_payee_check")),
 )
 
 Index(None, payments.c.payer_firm_id)
 Index(None, payments.c.payee_firm_id)
 
-# BL-1 (docs/idempotency.md §3.1). A row means "this key's batch was committed";
-# its answer is always 201 with an empty body, so no status or body is stored.
+# BL-1 (docs/idempotency.md §3.1). A row means "this payer's batch under this key
+# was committed"; its answer is always 201 with an empty body, so no status or body
+# is stored. Keys are scoped to the payer: the primary key is (payer_firm_id, key).
+# payer_firm_id has no foreign key on purpose: the check would take FOR KEY SHARE
+# on the payer's row before the batch's FOR UPDATE, and two keyed batches of one
+# payer would deadlock (migration 0003, docs/architecture.md §7.3).
 idempotency_keys = Table(
     "idempotency_keys",
     metadata,
+    Column("payer_firm_id", Integer, primary_key=True),
     Column("key", Text, primary_key=True),
     Column("request_hash", BYTEA, nullable=False),  # SHA-256 of app.idempotency.fingerprint
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),

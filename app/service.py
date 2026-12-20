@@ -18,7 +18,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from sqlalchemy import Connection, Engine, insert, select, text, update
+from sqlalchemy import Connection, Engine, LargeBinary, insert, literal, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
@@ -196,7 +196,7 @@ def _attempt(
         with engine.connect() as conn, conn.begin() as transaction:
             _set_timeouts(conn, lock_timeout_ms, statement_timeout_ms)
             if idempotency is not None:
-                stored_hash = _claim_key(conn, idempotency)
+                stored_hash = _claim_key(conn, idempotency, prepared.batch.payer_firm_uuid)
                 if stored_hash is not None:  # branch A: committed by an earlier request
                     transaction.rollback()  # nothing was written; no COMMIT
                     if stored_hash == idempotency.request_hash:
@@ -212,29 +212,45 @@ def _attempt(
         raise
 
 
-def _claim_key(conn: Connection, idempotency: IdempotencyKey) -> bytes | None:
+def _claim_key(conn: Connection, idempotency: IdempotencyKey, payer_uuid: str) -> bytes | None:
     """Step 1 of docs/idempotency.md §3.2. None: the key row is ours (uncommitted).
 
+    Keys are scoped to the payer: the row is (payer_firm_id, key). The payer's id
+    comes from a plain subquery on firms, which takes no row lock, so the lock
+    order of the batch stays "key first, then all firms in one FOR UPDATE".
+
     Otherwise the request_hash of the committed row. If another transaction holds
-    an uncommitted row with this key, the INSERT waits for it (up to lock_timeout,
-    then 55P03 -> 503): after its COMMIT, DO NOTHING returns no row and the
-    SELECT, a new statement with a new snapshot under READ COMMITTED, sees the
-    committed row; after its ROLLBACK the INSERT goes through.
+    an uncommitted row with this payer and key, the INSERT waits for it (up to
+    lock_timeout, then 55P03 -> 503): after its COMMIT, DO NOTHING returns no row
+    and the SELECT, a new statement with a new snapshot under READ COMMITTED, sees
+    the committed row; after its ROLLBACK the INSERT goes through.
+
+    An unknown payer inserts nothing and finds nothing: UnknownFirm (422), the
+    same answer as without a key.
     """
+    payer_id = select(firms.c.id).where(firms.c.uuid == payer_uuid).scalar_subquery()
     for _ in range(2):
         claimed = conn.execute(
             pg_insert(idempotency_keys)
-            .values(key=idempotency.key, request_hash=idempotency.request_hash)
-            .on_conflict_do_nothing(index_elements=[idempotency_keys.c.key])
+            .from_select(
+                ["payer_firm_id", "key", "request_hash"],
+                select(payer_id, literal(idempotency.key), literal(idempotency.request_hash, LargeBinary))
+                .where(payer_id.is_not(None)),
+            )
+            .on_conflict_do_nothing(index_elements=[idempotency_keys.c.payer_firm_id, idempotency_keys.c.key])
             .returning(idempotency_keys.c.key)
         ).first()
         if claimed is not None:
             return None
         stored = conn.execute(
-            select(idempotency_keys.c.request_hash).where(idempotency_keys.c.key == idempotency.key)
+            select(idempotency_keys.c.request_hash).where(
+                idempotency_keys.c.payer_firm_id == payer_id, idempotency_keys.c.key == idempotency.key
+            )
         ).scalar_one_or_none()
         if stored is not None:
             return bytes(stored)
+        if conn.execute(select(payer_id)).scalar() is None:
+            raise UnknownFirm()
         # The row was deleted between the two statements (only possible with a
         # manual cleanup, §4.7): the key is free again, so try to claim it once more.
     raise RuntimeError("idempotency key neither claimed nor found")

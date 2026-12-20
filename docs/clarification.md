@@ -118,7 +118,7 @@
 ### Q‑DB‑1 ✅ Изменения схемы
 > ✅ Таблицы, колонки и типы — строго как в PDF. Добавляются только: `firms.uuid UNIQUE NOT NULL`, FK `payments.payer_firm_id/payee_firm_id → firms(id)`, `CHECK (amount_cents > 0)`, `CHECK (balance_cents >= 0)`, **`NOT NULL` для `name` и `description`** (пустая строка в `description` допустима), остальные колонки `NOT NULL`, индексы на `payments(payer_firm_id)` и `payments(payee_firm_id)`, автоинкремент `id`. `created_at`, `bulk_id`, `BIGINT`, тип `UUID` — в бэклог.
 
-> ✅ **Исключение (2026-12-20, Q‑IDEM‑8):** новая таблица `idempotency_keys(key TEXT PK, request_hash BYTEA, created_at TIMESTAMPTZ)` для BL‑1. Таблицы `firms` и `payments` не меняются. DDL — [`idempotency.md`](idempotency.md) §3.1.
+> ✅ **Исключение (2026-12-20, Q‑IDEM‑8):** новая таблица `idempotency_keys` для BL‑1; с миграции `0003` её первичный ключ `(payer_firm_id, key)`. В `payments` миграция `0003` добавляет `CHECK (payer_firm_id <> payee_firm_id)`. DDL — [`idempotency.md`](idempotency.md) §3.1.
 
 <a id="q-db-2"></a>
 ### Q‑DB‑2 ✅ Переполнение INTEGER
@@ -180,7 +180,8 @@
 
 <a id="q-idem-2"></a>
 ### Q‑IDEM‑2 ✅ Область уникальности ключа
-> ✅ **Весь сервис.** Плательщик входит в отпечаток запроса, поэтому тот же ключ с другим плательщиком → 409.
+> ~~Весь сервис.~~ Пересмотрено Alex 2026‑12‑21.
+> ✅ **Пара (плательщик, ключ).** Аутентификации нет, поэтому «клиент» — это плательщик. Глобальный ключ давал ложный 409 плательщику Б, если тот же ключ уже занял плательщик А, и сообщал Б, что ключ кем‑то использован. Первичный ключ `idempotency_keys` — `(payer_firm_id, key)`, миграция `0003`; старые строки удалены (только тестовые данные). Вместе с этим добавлен `CHECK (payer_firm_id <> payee_firm_id)` с именем `payments_payer_payee_check`.
 
 <a id="q-idem-3"></a>
 ### Q‑IDEM‑3 ✅ Формат ключа
@@ -233,7 +234,7 @@
 | Q‑ENV‑1 | Стек | ✅ |
 | Q‑ENV‑2 | СУБД и запуск | ✅ PostgreSQL; Docker Compose обязателен |
 | Q‑ENV‑3 | Несколько инстансов | ✅ 2 инстанса + Nginx |
-| Q‑IDEM‑1…8 | Идемпотентность | ✅ 409 при конфликте; ключ на весь сервис; формат `[A-Za-z0-9._:~+/=-]{1,255}`; порядок позиций значим; `Idempotent-Replayed: true`; занят > 2 с → 503; хранение бессрочно; таблица `idempotency_keys` |
+| Q‑IDEM‑1…8 | Идемпотентность | ✅ 409 при конфликте; ключ в паре (плательщик, ключ); формат `[A-Za-z0-9._:~+/=-]{1,255}`; порядок позиций значим; `Idempotent-Replayed: true`; занят > 2 с → 503; хранение бессрочно; таблица `idempotency_keys` |
 | Q‑BIZ‑4, Q‑BIZ‑5, Q‑DB‑4, Q‑ENV‑4, Q‑ENV‑5, Q‑SCOPE‑1 | — | ⏳ РД |
 
 <a id="api-contract"></a>

@@ -210,13 +210,16 @@ resend a request whose answer it lost and be sure the batch is applied once.
 
 * **Format.** 1 to 255 characters from `A-Z a-z 0-9 - _ . : ~ + / =`, case
   matters; a UUID is a good choice. The quoted form of the IETF draft
-  (`"abc"`) means the same key as `abc`. One key is unique across the whole
-  service, not per payer.
+  (`"abc"`) means the same key as `abc`.
+* **Keys belong to the payer.** A key is unique per payer firm: two payers may
+  use the same key independently, and neither gets a 409 or waits because of
+  the other's key. There is no authentication, so the payer stands in for
+  "the client".
 * **Same key, same batch,** after the first one was committed: `201`, empty
   body, `Idempotent-Replayed: true`. Nothing is written and the balances are
   not checked again, so the replay works even if the payer could not afford
   the batch any more.
-* **Same key, other batch:** `409 idempotency_key_reused`. Batches are
+* **Same payer, same key, other batch:** `409 idempotency_key_reused`. Batches are
   compared after validation: the payer, then every payment in order as
   (payee, cents, description). `"300"` and `"300.00"` are the same, UUID case
   and JSON formatting do not matter; the order of payments and the exact
@@ -224,11 +227,11 @@ resend a request whose answer it lost and be sure the batch is applied once.
 * **Only committed batches keep their key.** A rejected request (any 4xx, 503
   or 500 before COMMIT) rolls the key back with everything else, so the same
   key can be sent again and is checked afresh.
-* **A parallel request with the same key** waits until the first one ends: it
+* **A parallel request of the same payer with the same key** waits until the first one ends: it
   replays after a COMMIT, or runs the batch itself after a ROLLBACK. If it
   waits longer than 2 s, it gets 503 and can resend.
-* Keys are kept indefinitely (table `idempotency_keys`, 32-byte SHA-256 of the
-  batch per key).
+* Keys are kept indefinitely (table `idempotency_keys`, primary key
+  `(payer_firm_id, key)`, 32-byte SHA-256 of the batch per key).
 
 The full design, with the SQL and every failure case, is in
 [`docs/idempotency.md`](docs/idempotency.md).
@@ -240,9 +243,11 @@ The full design, with the SQL and every failure case, is in
    Credits are summed per payee (a payee may appear more than once).
 3. One transaction (`app/service.py`):
    1. `SET LOCAL lock_timeout = 2s`, `SET LOCAL statement_timeout = 5s`.
-   1. With a key only: `INSERT INTO idempotency_keys ... ON CONFLICT DO NOTHING`.
-      If the key is committed already, read its fingerprint, `ROLLBACK`
-      (no COMMIT) and answer the replay or 409.
+   1. With a key only: `INSERT INTO idempotency_keys (payer_firm_id, key, ...)
+      ... ON CONFLICT (payer_firm_id, key) DO NOTHING`; the payer's id comes
+      from a plain subquery on `firms`, which locks nothing. If the key is
+      committed already, read its fingerprint, `ROLLBACK` (no COMMIT) and
+      answer the replay or 409.
    2. **One** `SELECT id, uuid, balance_cents FROM firms WHERE uuid IN (...)
       ORDER BY id FOR UPDATE` locks the payer and all payees.
    3. Checks on the locked rows: every firm exists, the payer can pay, no payee
@@ -271,8 +276,9 @@ The full design, with the SQL and every failure case, is in
   not hold a connection and a worker for long.
 * **All or nothing.** Every write is inside the one transaction; a failure at
   any step rolls it all back. The database guards it as well:
-  `CHECK (balance_cents >= 0)`, `CHECK (amount_cents > 0)`, foreign keys,
-  `NOT NULL` everywhere.
+  `CHECK (balance_cents >= 0)`, `CHECK (amount_cents > 0)`,
+  `payments_payer_payee_check` (`payer_firm_id <> payee_firm_id`, behind the
+  `self_payment` check), foreign keys, `NOT NULL` everywhere.
 * **Unknown COMMIT outcome.** If the connection breaks during COMMIT the service
   cannot know whether the batch was applied, and says so (500
   `commit_outcome_unknown`) rather than inviting a retry that could pay twice.
@@ -281,7 +287,11 @@ The full design, with the SQL and every failure case, is in
   transaction inserting the same key waits on the unique index until the
   first one ends; PostgreSQL then tells it whether the first committed (it
   replays) or rolled back (it runs the batch). A waiting transaction holds no
-  locks, so this adds no deadlock. A test holds the first transaction right
+  locks, so this adds no deadlock. `idempotency_keys.payer_firm_id` has **no
+  foreign key** on purpose: the check would take `FOR KEY SHARE` on the payer's
+  row before the batch's `FOR UPDATE`, and two keyed batches of one payer would
+  deadlock. A test runs 40 such batches at once and requires one attempt each;
+  with the foreign key it fails. A test holds the first transaction right
   after its key INSERT and releases it only when PostgreSQL shows the second
   one waiting for it (`tests/concurrency/test_idempotency_race.py`).
 * **nginx** never re-sends a POST to the other instance once it has been sent
@@ -314,7 +324,8 @@ app/
   request_log.py  per-request JSON log line
   tables.py       SQLAlchemy Core tables
   config.py       settings from environment variables
-migrations/       Alembic (0001: firms, payments; 0002: idempotency_keys)
+migrations/       Alembic (0001: firms, payments; 0002: idempotency_keys;
+                  0003: keys per payer, no payment to self)
 scripts/          seed.sql, reset.sql, apply_sql.py
 examples/         the sample request from the task and sample.sh
 docs/             task, specification, clarifications, architecture, plan, test cases, idempotency
@@ -331,8 +342,8 @@ Decisions made where the task leaves room (all of them are in
 * **Idempotency is optional.** Without an `Idempotency-Key` the same request
   sent twice is applied twice if the payer can afford it. With one, see
   "Idempotency-Key" above: 409 for a reused key, replays marked with
-  `Idempotent-Replayed: true`, keys unique across the service and kept
-  indefinitely, rejected requests not remembered.
+  `Idempotent-Replayed: true`, keys unique per payer and kept indefinitely,
+  rejected requests not remembered.
 * **Amounts** are strings, positive, with at most two decimals, and fit in
   `INTEGER` cents (up to $21,474,836.47 per amount, per total and per balance).
 * **Validation.** Unknown fields are rejected. `description` is required, may
@@ -340,7 +351,8 @@ Decisions made where the task leaves room (all of them are in
   payments and a body of at most 1 MiB. Paying yourself is rejected. The same
   payee may appear several times. Overdraft is not allowed.
 * **Schema** as in the task, with the constraints above, and `name` and
-  `description` are `NOT NULL`. The only extra table is `idempotency_keys`.
+  `description` are `NOT NULL`, and a payment to self is refused by a CHECK.
+  The only extra table is `idempotency_keys`.
 * **Transactions.** One transaction per attempt. Deadlocks are retried, up to
   4 attempts with a 50–100 ms pause. Lock timeout 2 s and statement timeout 5 s
   give 503 without a retry. Any error during COMMIT is reported as an unknown
