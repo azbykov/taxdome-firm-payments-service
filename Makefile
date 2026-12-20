@@ -1,4 +1,4 @@
-.PHONY: install test test-unit test-integration db-up db-down migrate seed reset
+.PHONY: install test test-unit test-integration test-compose db-up db-down up down clean logs migrate seed reset
 
 install:
 	uv sync --frozen
@@ -17,6 +17,26 @@ db-up:
 
 db-down:
 	docker compose down
+
+# The whole system: PostgreSQL, migrate (schema + demo firms), app1, app2, nginx.
+# The service answers on http://localhost:$${APP_PORT:-8080}.
+up:
+	docker compose up -d --build --wait
+
+# Stops the system; the database volume (payments, balances) is kept.
+down:
+	docker compose down
+
+# Stops the system and deletes the database volume.
+clean:
+	docker compose down -v
+
+logs:
+	docker compose logs -f app1 app2
+
+# Against the system started by make up. Resets its demo data first.
+test-compose:
+	COMPOSE_TESTS=1 uv run --frozen pytest tests/compose
 
 # Local database from docker compose (make db-up). DB_HOST_PORT overrides the port.
 LOCAL_DATABASE_URL ?= postgresql+psycopg://app:app@localhost:$${DB_HOST_PORT:-55432}/payments
