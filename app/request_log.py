@@ -1,8 +1,9 @@
 """One structured JSON log line per request (architecture §12).
 
 Fields: HTTP status, error code, payer uuid, number of payments, total in cents,
-time spent in database transactions, number of transaction attempts, and the
-whole request duration. The request body and descriptions are never logged.
+time spent in database transactions, number of transaction attempts, the
+whole request duration and the Idempotency-Key outcome. The request body,
+descriptions and the key itself are never logged.
 """
 
 import json
@@ -29,6 +30,10 @@ class RequestLog:
     attempts: int | None = None
     transaction_ms: float | None = None
     duration_ms: float | None = None
+    # None: rejected before the body was parsed (415, 400, 413). "none": no Idempotency-Key.
+    # With a key: "new" (not committed before, processed as a new batch; `code` tells
+    # how it ended), "replayed" (201 + Idempotent-Replayed), "conflict" (409).
+    idempotency: str | None = None
 
 
 def current(request: Request) -> RequestLog | None:

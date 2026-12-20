@@ -5,6 +5,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request, Response
 
 from app.body import read_json
+from app.errors import IdempotencyKeyReused
 from app.idempotency import IdempotencyKey, fingerprint
 from app.request_log import current
 from app.schemas import validate_batch
@@ -30,11 +31,13 @@ def bulk_payments(request: Request, data: Any = Depends(read_json)) -> Response:
     """
     settings = request.app.state.settings
     log = current(request)
+    key = request.state.idempotency_key
+    if log is not None:
+        log.idempotency = "none" if key is None else "new"  # the key itself is not logged
     batch = validate_batch(data)
     if log is not None:
         log.payer_firm_uuid, log.payments = batch.payer_firm_uuid, len(batch.payments)
     prepared = prepare_batch(batch)
-    key = request.state.idempotency_key
     idempotency = IdempotencyKey(key, fingerprint(batch)) if key is not None else None
     stats = BatchStats()
     if log is not None:
@@ -49,9 +52,15 @@ def bulk_payments(request: Request, data: Any = Depends(read_json)) -> Response:
             stats=stats,
             idempotency=idempotency,
         )
+    except IdempotencyKeyReused:
+        if log is not None:
+            log.idempotency = "conflict"
+        raise
     finally:
         if log is not None:
             log.attempts, log.transaction_ms = stats.attempts, stats.transaction_ms
     if stats.replayed:
+        if log is not None:
+            log.idempotency = "replayed"
         return Response(status_code=201, headers={REPLAYED_HEADER: "true"})
     return Response(status_code=201)

@@ -1,5 +1,6 @@
 """T17: one JSON log line per request with status, code, payer, payments, total,
-transaction time and attempts; never the body or descriptions."""
+transaction time and attempts; never the body or descriptions.
+I-09: the idempotency outcome, never the key itself."""
 
 import json
 import logging
@@ -27,7 +28,7 @@ BODY = {
 }
 FIELDS = {
     "method", "path", "status", "code", "payer_firm_uuid", "payments",
-    "total_cents", "attempts", "transaction_ms", "duration_ms",
+    "total_cents", "attempts", "transaction_ms", "duration_ms", "idempotency",
 }
 
 
@@ -80,6 +81,7 @@ def test_success_line(client: TestClient, lines):
         "attempts": 1,
         "transaction_ms": None,
         "duration_ms": None,
+        "idempotency": "none",
     }
     assert 0 < line["transaction_ms"] <= line["duration_ms"]
 
@@ -185,3 +187,60 @@ def test_database_errors_do_not_carry_parameters(clean_db):
     with pytest.raises(DBAPIError) as exc, clean_db.connect() as conn:
         conn.execute(text("SELECT CAST(:p AS text), 1 / 0"), {"p": SECRET})
     assert SECRET not in str(exc.value)
+
+
+# --- Idempotency-Key (I-09) ---------------------------------------------------------------
+
+KEY = "key-7f3a-do-not-log"
+
+
+def post_keyed(client: TestClient, body: dict = BODY, key: str = KEY):
+    return client.post("/bulk_payments", json=body, headers={"Idempotency-Key": key})
+
+
+def test_idempotency_new_then_replayed(client: TestClient, lines):
+    assert post_keyed(client).status_code == 201
+    assert post_keyed(client).status_code == 201
+    first, second = lines()
+    assert (first["status"], first["code"], first["idempotency"], first["attempts"]) == (201, None, "new", 1)
+    assert (second["status"], second["code"], second["idempotency"], second["attempts"]) == (201, None, "replayed", 1)
+
+
+def test_idempotency_conflict(client: TestClient, lines):
+    post_keyed(client)
+    other = {**BODY, "payments": BODY["payments"][:1]}
+    assert post_keyed(client, other).status_code == 409
+    line = lines()[-1]
+    assert (line["status"], line["code"], line["idempotency"]) == (409, "idempotency_key_reused", "conflict")
+
+
+def test_idempotency_new_on_a_rejected_request(client: TestClient, lines):
+    """A key that was not committed before: processed as new; the code says how it ended."""
+    body = {"payer_firm_uuid": L, "payments": [{"amount": "500.01", "payee_firm_uuid": N, "description": "x"}]}
+    assert post_keyed(client, body).status_code == 422
+    (line,) = lines()
+    assert (line["code"], line["idempotency"]) == ("insufficient_funds", "new")
+
+
+def test_idempotency_on_an_invalid_body(client: TestClient, lines):
+    assert post_keyed(client, {**BODY, "extra": 1}).status_code == 422
+    assert client.post("/bulk_payments", json={**BODY, "extra": 1}).status_code == 422
+    with_key, without_key = lines()
+    assert (with_key["code"], with_key["idempotency"]) == ("validation_error", "new")
+    assert (without_key["code"], without_key["idempotency"]) == ("validation_error", "none")
+
+
+def test_idempotency_is_null_before_the_body_is_parsed(client: TestClient, lines):
+    assert post_keyed(client, key="a b").status_code == 400
+    assert client.post("/bulk_payments", content=b"{}", headers={"Idempotency-Key": KEY}).status_code == 415
+    invalid_key, wrong_type = lines()
+    assert (invalid_key["code"], invalid_key["idempotency"]) == ("invalid_idempotency_key", None)
+    assert (wrong_type["code"], wrong_type["idempotency"]) == ("unsupported_media_type", None)
+
+
+def test_the_key_itself_is_never_logged(client: TestClient, caplog):
+    caplog.set_level(logging.DEBUG)  # every logger, every level
+    post_keyed(client)
+    post_keyed(client)
+    post_keyed(client, {**BODY, "payments": BODY["payments"][:1]})
+    assert KEY not in caplog.text
