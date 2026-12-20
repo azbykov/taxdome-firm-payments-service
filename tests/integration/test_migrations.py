@@ -1,11 +1,11 @@
-"""The migration is reversible and produces exactly app.tables.metadata."""
+"""The migrations are reversible and produce exactly app.tables.metadata."""
 
 from collections.abc import Iterator
 
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from sqlalchemy import URL, create_engine, inspect, pool
+from sqlalchemy import URL, create_engine, inspect, pool, text
 
 from app.tables import metadata
 from tests import dbutil
@@ -29,13 +29,36 @@ def table_names(url: URL) -> set[str]:
         engine.dispose()
 
 
+ALL_TABLES = {"alembic_version", "firms", "payments", "idempotency_keys"}
+
+
 def test_upgrade_downgrade_upgrade(empty_db: URL):
     dbutil.upgrade(empty_db)
-    assert table_names(empty_db) == {"alembic_version", "firms", "payments"}
+    assert table_names(empty_db) == ALL_TABLES
     dbutil.downgrade(empty_db)
     assert table_names(empty_db) == {"alembic_version"}
     dbutil.upgrade(empty_db)
-    assert table_names(empty_db) == {"alembic_version", "firms", "payments"}
+    assert table_names(empty_db) == ALL_TABLES
+
+
+def test_0002_downgrade_drops_only_idempotency_keys(empty_db: URL):
+    """I-03: 0002 can be rolled back alone; firms and payments keep their data."""
+    dbutil.upgrade(empty_db)
+    engine = create_engine(empty_db, poolclass=pool.NullPool)
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("INSERT INTO firms (name, balance_cents, uuid) VALUES ('A', 10, 'a')"))
+            conn.execute(text("INSERT INTO idempotency_keys (key, request_hash) VALUES ('k', decode(repeat('00', 32), 'hex'))"))
+        dbutil.downgrade(empty_db, "0001")
+        assert table_names(empty_db) == {"alembic_version", "firms", "payments"}
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT count(*) FROM firms")).scalar_one() == 1
+        dbutil.upgrade(empty_db)
+        assert table_names(empty_db) == ALL_TABLES
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT count(*) FROM idempotency_keys")).scalar_one() == 0
+    finally:
+        engine.dispose()
 
 
 def test_migration_matches_metadata(empty_db: URL):

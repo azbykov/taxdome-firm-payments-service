@@ -145,3 +145,80 @@ def test_snapshot_reads_schema(clean_db: Engine, two_firms):
     # The seed's firms are there too; check only the firms this test created.
     assert {payer: snap.balances[payer], payee: snap.balances[payee]} == {payer: 0, payee: 0}
     assert snap.payments == (Payment(1, payer, payee, 5),)
+
+
+# --- idempotency_keys (I-03, docs/idempotency.md §3.1) ---------------------------------
+
+HASH = bytes(32)
+
+
+def insert_key(conn: Connection, key="k", request_hash: bytes | None = HASH) -> None:
+    conn.execute(
+        text("INSERT INTO idempotency_keys (key, request_hash) VALUES (:k, :h)"),
+        {"k": key, "h": request_hash},
+    )
+
+
+def test_idempotency_keys_column_types(clean_db: Engine):
+    columns = {c["name"]: c for c in inspect(clean_db).get_columns("idempotency_keys")}
+    assert {name: str(c["type"]) for name, c in columns.items()} == {
+        "key": "TEXT",
+        "request_hash": "BYTEA",
+        "created_at": "TIMESTAMP",
+    }
+    assert columns["created_at"]["type"].timezone is True
+    assert all(not c["nullable"] for c in columns.values())
+
+
+def test_idempotency_keys_primary_key_and_no_other_indexes(clean_db: Engine):
+    insp = inspect(clean_db)
+    pk = insp.get_pk_constraint("idempotency_keys")
+    assert (pk["name"], pk["constrained_columns"]) == ("idempotency_keys_pkey", ["key"])
+    assert insp.get_indexes("idempotency_keys") == []  # no created_at index without a cleanup (Q-IDEM-7)
+
+
+def test_duplicate_key_rejected(clean_db: Engine):
+    with clean_db.begin() as conn:
+        insert_key(conn, "same")
+    assert_rejected(clean_db, lambda c: insert_key(c, "same"), "idempotency_keys_pkey")
+
+
+def test_keys_are_case_sensitive(clean_db: Engine):
+    with clean_db.begin() as conn:
+        insert_key(conn, "Abc")
+        insert_key(conn, "abc")
+
+
+@pytest.mark.parametrize("key", ["a", "x" * 255])
+def test_key_length_bounds_allowed(clean_db: Engine, key: str):
+    with clean_db.begin() as conn:
+        insert_key(conn, key)
+
+
+@pytest.mark.parametrize("key", ["", "x" * 256])
+def test_key_length_out_of_bounds_rejected(clean_db: Engine, key: str):
+    assert_rejected(clean_db, lambda c: insert_key(c, key), "idempotency_keys_key_check")
+
+
+@pytest.mark.parametrize("size", [0, 31, 33])
+def test_request_hash_must_be_32_bytes(clean_db: Engine, size: int):
+    assert_rejected(
+        clean_db, lambda c: insert_key(c, request_hash=bytes(size)), "idempotency_keys_request_hash_check"
+    )
+
+
+@pytest.mark.parametrize("column", ["key", "request_hash"])
+def test_idempotency_key_columns_not_null(clean_db: Engine, column: str):
+    values = {"key": "'k'", "request_hash": "decode(repeat('00', 32), 'hex')"} | {column: "NULL"}
+    sql = f"INSERT INTO idempotency_keys ({', '.join(values)}) VALUES ({', '.join(values.values())})"
+    with pytest.raises(IntegrityError, match="not-null"), clean_db.begin() as conn:
+        conn.execute(text(sql))
+
+
+def test_created_at_defaults_to_transaction_time(clean_db: Engine):
+    with clean_db.begin() as conn:
+        insert_key(conn)
+        now, created = conn.execute(
+            text("SELECT now(), created_at FROM idempotency_keys WHERE key = 'k'")
+        ).one()
+    assert created == now

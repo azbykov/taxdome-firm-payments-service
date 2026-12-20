@@ -50,7 +50,7 @@ PSQL = docker compose exec -T db psql -U app -d payments -v ON_ERROR_STOP=1 -1 -
 seed:
 	$(PSQL) < scripts/seed.sql
 
-# Deletes all firms and payments, then seeds the PDF state.
+# Deletes all firms, payments and idempotency keys, then seeds the PDF state.
 reset:
 	cat scripts/reset.sql scripts/seed.sql | $(PSQL)
 

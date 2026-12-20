@@ -1,12 +1,14 @@
 """SQLAlchemy Core MetaData and tables.
 
-Columns and types follow the task PDF; only constraints, indexes and identity
-are added (docs/architecture.md §8). Constraint names match PostgreSQL defaults.
+Columns and types of firms and payments follow the task PDF; only constraints,
+indexes and identity are added (docs/architecture.md §8). idempotency_keys is
+the one extra table (BL-1, Q-IDEM-8). Constraint names match PostgreSQL defaults.
 """
 
 from sqlalchemy import (
     CheckConstraint,
     Column,
+    DateTime,
     ForeignKey,
     Identity,
     Index,
@@ -14,7 +16,9 @@ from sqlalchemy import (
     MetaData,
     Table,
     Text,
+    text,
 )
+from sqlalchemy.dialects.postgresql import BYTEA
 
 metadata = MetaData(
     naming_convention={
@@ -49,3 +53,15 @@ payments = Table(
 
 Index(None, payments.c.payer_firm_id)
 Index(None, payments.c.payee_firm_id)
+
+# BL-1 (docs/idempotency.md §3.1). A row means "this key's batch was committed";
+# its answer is always 201 with an empty body, so no status or body is stored.
+idempotency_keys = Table(
+    "idempotency_keys",
+    metadata,
+    Column("key", Text, primary_key=True),
+    Column("request_hash", BYTEA, nullable=False),  # SHA-256 of app.idempotency.fingerprint
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=text("now()")),
+    CheckConstraint("char_length(key) BETWEEN 1 AND 255", name="key"),
+    CheckConstraint("octet_length(request_hash) = 32", name="request_hash"),
+)

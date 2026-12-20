@@ -121,3 +121,16 @@ def test_reset_restores_pdf_state(clean_db: Engine):
     assert firms(clean_db) == PDF_FIRMS
     assert payments(clean_db) == []
     assert insert_firm(clean_db, "new") == 4
+
+
+def test_reset_forgets_idempotency_keys(clean_db: Engine):
+    """After make reset a request with an old key must run again, not be answered as a replay."""
+    with clean_db.begin() as conn:
+        conn.execute(
+            text("INSERT INTO idempotency_keys (key, request_hash) VALUES ('k', decode(repeat('00', 32), 'hex'))")
+        )
+
+    run_sql(clean_db, RESET_FILE, SEED_FILE)
+
+    with clean_db.connect() as conn:
+        assert conn.execute(text("SELECT count(*) FROM idempotency_keys")).scalar_one() == 0
