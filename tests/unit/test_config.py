@@ -78,3 +78,29 @@ def test_db_pool_timeout_invalid(monkeypatch: pytest.MonkeyPatch, value: str):
     monkeypatch.setenv("DB_POOL_TIMEOUT_MS", value)
     with pytest.raises(ValueError, match="DB_POOL_TIMEOUT_MS"):
         load_settings()
+
+
+# --- HEALTH_TIMEOUT_MS (T23) ---------------------------------------------------------
+
+
+def test_health_timeout_default(monkeypatch: pytest.MonkeyPatch):
+    """2 s: below the 3 s timeout of the compose healthcheck."""
+    monkeypatch.delenv("HEALTH_TIMEOUT_MS", raising=False)
+    assert load_settings().health_timeout_ms == 2000
+
+
+def test_health_timeout_from_env(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("HEALTH_TIMEOUT_MS", "750")
+    assert load_settings().health_timeout_ms == 750
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "", "abc", "1.5", " 5", "５"])
+def test_health_timeout_invalid(monkeypatch: pytest.MonkeyPatch, value: str):
+    monkeypatch.setenv("HEALTH_TIMEOUT_MS", value)
+    with pytest.raises(ValueError, match="HEALTH_TIMEOUT_MS"):
+        load_settings()
+
+
+def test_health_timeout_invalid_in_settings():
+    with pytest.raises(ValueError, match="HEALTH_TIMEOUT_MS"):
+        Settings(health_timeout_ms=0)

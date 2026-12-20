@@ -16,6 +16,10 @@ MAX_DB_MAX_ATTEMPTS = 4
 # (SQLAlchemy's default) and hold a worker thread meanwhile.
 DEFAULT_DB_POOL_TIMEOUT_MS = 2000
 
+# The whole GET /health/ready check: connect and SELECT 1. Below the 3 s timeout
+# of the compose healthcheck, so a hung check fails as 503, not as a killed probe.
+DEFAULT_HEALTH_TIMEOUT_MS = 2000
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -26,8 +30,12 @@ class Settings:
     db_statement_timeout_ms: int = 5000
     db_max_attempts: int = 4
     db_pool_timeout_ms: int = DEFAULT_DB_POOL_TIMEOUT_MS
+    health_timeout_ms: int = DEFAULT_HEALTH_TIMEOUT_MS
 
     def __post_init__(self) -> None:
+        health = self.health_timeout_ms
+        if type(health) is not int or health < 1:
+            raise ValueError(_positive_ms_message("HEALTH_TIMEOUT_MS", health))
         timeout = self.db_pool_timeout_ms
         if type(timeout) is not int or timeout < 1:
             raise ValueError(_pool_timeout_message(timeout))
@@ -43,15 +51,23 @@ def _attempts_message(value: object) -> str:
     )
 
 
+def _positive_ms_message(name: str, value: object) -> str:
+    return f"{name} must be a positive integer (milliseconds), got {value!r}"
+
+
 def _pool_timeout_message(value: object) -> str:
-    return f"DB_POOL_TIMEOUT_MS must be a positive integer (milliseconds), got {value!r}"
+    return _positive_ms_message("DB_POOL_TIMEOUT_MS", value)
+
+
+def _positive_ms_from_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, str(default))
+    if not re.fullmatch(r"[0-9]+", raw):
+        raise ValueError(_positive_ms_message(name, raw))
+    return int(raw)  # > 0 is checked by Settings
 
 
 def _pool_timeout_from_env() -> int:
-    raw = os.environ.get("DB_POOL_TIMEOUT_MS", str(DEFAULT_DB_POOL_TIMEOUT_MS))
-    if not re.fullmatch(r"[0-9]+", raw):
-        raise ValueError(_pool_timeout_message(raw))
-    return int(raw)  # > 0 is checked by Settings
+    return _positive_ms_from_env("DB_POOL_TIMEOUT_MS", DEFAULT_DB_POOL_TIMEOUT_MS)
 
 
 def _max_attempts_from_env() -> int:
@@ -72,4 +88,5 @@ def load_settings() -> Settings:
         db_statement_timeout_ms=int(os.environ.get("DB_STATEMENT_TIMEOUT_MS", "5000")),
         db_max_attempts=_max_attempts_from_env(),
         db_pool_timeout_ms=_pool_timeout_from_env(),
+        health_timeout_ms=_positive_ms_from_env("HEALTH_TIMEOUT_MS", DEFAULT_HEALTH_TIMEOUT_MS),
     )

@@ -29,7 +29,7 @@
 | Q‑BIZ‑1 Платёж себе | 422 `self_payment` | §5 D‑8 |
 | Q‑API‑5 Аутентификация | Вне объёма | §9 |
 
-**HTTP‑контракт:** 415 → 400 (`invalid_idempotency_key`, только при наличии заголовка) → 413 → 400 → 422 → 409 (только с ключом) → 201 (пустое тело; при повторе с `Idempotent-Replayed: true`); 503 — `lock_timeout`, исчерпаны попытки, БД недоступна и пакет точно не зафиксирован; 500 — неизвестный исход COMMIT (`commit_outcome_unknown`) или прочая ошибка (`internal_error`). `Retry-After` не отдаётся.
+**HTTP‑контракт:** 415 → 400 (`invalid_idempotency_key`, только при наличии заголовка) → 413 → 400 → 422 → 409 (только с ключом) → 201 (пустое тело; при повторе с `Idempotent-Replayed: true`); 503 — `lock_timeout`, `statement_timeout`, исчерпаны попытки, нет свободного соединения пула, БД недоступна и пакет точно не зафиксирован; 500 — неизвестный исход COMMIT (`commit_outcome_unknown`) или прочая ошибка (`internal_error`). `Retry-After` не отдаётся.
 
 Коды причины: `unsupported_media_type` (415), `payload_too_large` (413), `invalid_json`, `invalid_idempotency_key` (400), `idempotency_key_reused` (409), `validation_error`, `unknown_firm`, `self_payment`, `amount_out_of_range`, `insufficient_funds` (422), `service_unavailable` (503), `commit_outcome_unknown`, `internal_error` (500).
 
@@ -214,6 +214,7 @@
 | D‑10 | `lock_timeout` (без повтора) или deadlock после 4 попыток | ✅ **503** `service_unavailable` | Q‑DB‑3; не «отказ», а ошибка сервера, состояние БД не меняется |
 | D‑10a | БД недоступна, и известно, что пакет не зафиксирован (до COMMIT) | ✅ 503 `service_unavailable` | Q‑DB‑3 (A‑3); состояние не меняется |
 | D‑10b | Сработал `statement_timeout` (5 с) | ✅ 503 `service_unavailable` | Q‑DB‑3; транзакция откатывается, пакет точно не зафиксирован |
+| D‑10c | Нет свободного соединения пула за `DB_POOL_TIMEOUT_MS` (2 с) | ✅ 503 `service_unavailable` | транзакция не начиналась, состояние не меняется |
 | D‑11 | Прочая непредвиденная ошибка до COMMIT | 500 `internal_error` | Выведено; транзакция откатывается |
 | D‑12 | Обрыв соединения во время COMMIT — исход неизвестен | ✅ **500** `commit_outcome_unknown`, без автоматического повтора | Q‑DB‑3; пакет мог быть проведён. Без ключа клиент должен проверить состояние, а не слепо повторять; с ключом — повторить тот же запрос с тем же ключом (FR‑11) |
 | D‑13 | Тот же `Idempotency-Key`, другой пакет | ✅ **409** `idempotency_key_reused` | Q‑IDEM‑1; ничего не меняется |

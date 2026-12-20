@@ -76,7 +76,7 @@ make db-up
 make test
 ```
 
-`make test` runs about 610 unit, integration and concurrency tests against the
+`make test` runs about 650 unit, integration and concurrency tests against the
 PostgreSQL from compose. Each test session creates its own throwaway database
 (`payments_test_<random>`), migrates it with Alembic, and drops it at the end;
 the `payments` database is not touched.
@@ -87,9 +87,9 @@ nginx against both instances. **It resets the demo data in `payments`.**
 | Folder | What it covers |
 |---|---|
 | `tests/unit` | amount parsing, schema validation, aggregation, error mapping, settings, `Idempotency-Key` format, request fingerprint |
-| `tests/integration` | HTTP contract, transaction, rollback on a failed step, timeouts, deadlock retries, unknown COMMIT outcome, request log, `Idempotency-Key` (replay, conflict, no COMMIT on a replay) |
+| `tests/integration` | HTTP contract, transaction, rollback on a failed step, timeouts, deadlock retries, unknown COMMIT outcome, request log, `Idempotency-Key` (replay, conflict, no COMMIT on a replay), health checks (refused, hung connection, hung query, silent network) |
 | `tests/concurrency` | real parallel transactions on two engines (two "instances"): double spend, opposite and cyclic transfers, random load, two requests racing on one key |
-| `tests/compose` | through nginx: requests reach both instances, 100 parallel requests, one instance killed under load (also with keys and resends), `make sample` |
+| `tests/compose` | through nginx: requests reach both instances, 100 parallel requests, one instance killed under load (also with keys and resends), PostgreSQL stopped and started (instances go unhealthy and back), `make sample` |
 
 The guarantees that the database provides (locking, rollback) were also checked
 by mutation: break the mechanism on purpose (drop `FOR UPDATE`, lock the payer
@@ -158,6 +158,37 @@ Idempotency-Key: 8e03978e-40d5-43e8-bc93-6894a57f9324     (optional)
 On success: `201 Created` with an empty body, sent only after COMMIT. A replay
 of a request with the same `Idempotency-Key` gets the same answer plus
 `Idempotent-Replayed: true` (see below).
+
+### Health checks
+
+Both are `GET`, reachable through nginx on 8080, and answered with
+`Cache-Control: no-store`.
+
+| Path | Answer | What it means |
+|---|---|---|
+| `/health/live` | `200 {"status": "ok"}` | the process answers HTTP; the database is not touched |
+| `/health/ready` | `200 {"status": "ok", "checks": {"database": "ok"}}` or `503 {"status": "unavailable", "checks": {"database": "unavailable"}}` | PostgreSQL is reachable |
+
+* **What ready checks.** It opens a new connection of its own, outside the
+  request pool, and runs `SELECT 1`. A 200 means a new connection to PostgreSQL
+  can be made and a query answered. It does **not** mean the request pool has
+  a free connection: under load POST can answer 503 (pool exhausted) while
+  ready says 200. The schema version is not checked either.
+* **Bounded in time.** The whole check (connect and query) has a deadline,
+  `HEALTH_TIMEOUT_MS` (2000 by default), so a hung connection, a slow query or
+  a network that goes silent ends as 503 within about 2 s. Tests cover all
+  three, including a proxy that lets the login through and then drops every
+  byte.
+* **Docker Compose** uses `/health/ready` as the healthcheck of `app1` and
+  `app2` (every 2 s, unhealthy after 3 failures). Docker does not restart an
+  unhealthy container; the status gates nginx's start and `make up`. nginx does
+  not use it to pick an instance (open-source nginx has no active checks): with
+  the database down both instances are unhealthy and still answer POST with
+  503 `service_unavailable`.
+* **Logs.** Successful health requests are not logged. A failed ready check
+  writes the request line (503, `database_unavailable`) and a line from the
+  `app.health` logger with the kind of failure (`timeout` or an error class
+  such as `OperationalError`), never the host, port, user or database name.
 Errors have the body
 `{"error": {"code": "...", "message": "...", "details": [...]}}`
 (`details` only for field errors, with the path of each field). Balances are
@@ -306,7 +337,8 @@ payer UUID, number of payments, total in cents, time inside transactions,
 number of attempts, request duration, and the `Idempotency-Key` outcome
 (`none`, `new`, `replayed`, `conflict`). The body, descriptions and the key
 itself are never logged, and the engine hides bound parameters in database
-error messages.
+error messages. Successful health checks are not logged; failed ones are (see
+"Health checks").
 
 ### Layout
 
@@ -314,6 +346,7 @@ error messages.
 app/
   main.py         create_app(): settings, engine, error handlers, request log
   api.py          the endpoint
+  health.py       GET /health/live, GET /health/ready
   body.py         Content-Type, Idempotency-Key, 1 MiB limit, strict JSON
   idempotency.py  Idempotency-Key format, batch fingerprint
   schemas.py      Pydantic models, UUID normalisation, validate_batch()
@@ -326,7 +359,7 @@ app/
   config.py       settings from environment variables
 migrations/       Alembic (0001: firms, payments; 0002: idempotency_keys;
                   0003: keys per payer, no payment to self)
-scripts/          seed.sql, reset.sql, apply_sql.py
+scripts/          seed.sql, reset.sql, apply_sql.py, init-test-db.sql
 examples/         the sample request from the task and sample.sh
 docs/             task, specification, clarifications, architecture, plan, test cases, idempotency
 ```
@@ -418,8 +451,6 @@ Decisions made where the task leaves room (all of them are in
   reads balances straight from the database).
 * **`Retry-After`** on 503, metrics (requests, attempts, lock waits) and
   tracing.
-* **Health endpoint** on the application. Today the compose health check only
-  tests that the port accepts connections.
 
 ## How I worked
 

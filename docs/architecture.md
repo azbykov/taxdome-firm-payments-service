@@ -51,6 +51,7 @@
 
 - Инстансы не хранят состояния и не координируются между собой: вся синхронизация — в PostgreSQL (NFR‑1).
 - Сервис `migrate` (одноразовый контейнер) прогоняет `alembic upgrade head` и сид до старта приложений.
+- ✅ (T23) Healthcheck `app1`/`app2` в compose — `GET /health/ready` (каждые 2 с, unhealthy после 3 неудач). Docker не перезапускает unhealthy‑контейнер; статус задаёт порядок старта nginx и `make up --wait`. Бесплатный nginx не умеет активные проверки и выбирает инстанс без учёта статуса: при недоступной БД оба инстанса unhealthy и отвечают на POST 503 `service_unavailable`. Подробности — §11.1.
 - Лимит тела проверяет **приложение** (§5). В nginx `client_max_body_size` ставится с запасом (например, 2m), чтобы ответ 413 всегда приходил от приложения в едином формате.
 
 ---
@@ -60,8 +61,10 @@
 ```
 .
 ├── app/
-│   ├── main.py            # создание FastAPI, роутер, обработчики ошибок
+│   ├── main.py            # создание FastAPI, роутеры, обработчики ошибок, лог запросов
 │   ├── api.py             # эндпоинт POST /bulk_payments
+│   ├── health.py          # GET /health/live, GET /health/ready (T23, §11.1)
+│   ├── request_log.py     # одна JSON-строка на запрос (§12)
 │   ├── body.py            # проверка Content-Type, чтение тела с лимитом 1 МиБ, json.loads
 │   ├── idempotency.py     # разбор Idempotency-Key, отпечаток пакета (BL-1)
 │   ├── schemas.py         # Pydantic-модель запроса
@@ -72,14 +75,16 @@
 │   ├── errors.py          # доменные исключения → HTTP-коды и коды причин
 │   └── config.py          # настройки из переменных окружения
 ├── migrations/            # Alembic: схема + ограничения + индексы
-├── scripts/seed.sql       # три фирмы из PDF (стр. 4)
+├── scripts/               # seed.sql (три фирмы из PDF), reset.sql, apply_sql.py, init-test-db.sql
 ├── tests/
-│   ├── unit/              # money, валидация, агрегация, классификация ошибок
-│   ├── integration/       # эндпоинт + реальная PostgreSQL, инъекции сбоев
-│   └── concurrency/       # параллельные запросы, в т.ч. через nginx
+│   ├── unit/              # money, валидация, агрегация, классификация ошибок, настройки
+│   ├── integration/       # эндпоинт + реальная PostgreSQL, инъекции сбоев, health
+│   ├── concurrency/       # параллельные транзакции на двух движках («два инстанса»)
+│   └── compose/           # через nginx на поднятой системе (make test-compose)
 ├── examples/sample_request.json + sample.sh
 ├── docker-compose.yml, Dockerfile, nginx.conf
-├── Makefile               # up, migrate, seed, test, sample
+├── Makefile               # up, down, clean, logs, seed, reset, sample, install, db-up, test, test-compose
+├── .github/workflows/ci.yml
 ├── pyproject.toml
 ├── docs/
 └── README.md
@@ -101,11 +106,11 @@
 | Невалидный пакет (структура, лишние поля, типы, `amount`, пустой или > 1000 платежей, `description`, UUID, платёж себе, переполнение) | **422** | ошибка с кодом причины |
 | Отклонённый пакет (неизвестная фирма, переполнение баланса получателя) | **422** | `unknown_firm` / `amount_out_of_range` |
 | Отклонённый пакет (нехватка средств) | **422** | ошибка `insufficient_funds` |
-| `lock_timeout` (в том числе ожидание ключа, занятого параллельным запросом); исчерпаны 4 попытки при deadlock; БД недоступна и пакет точно не зафиксирован; `statement_timeout` | **503** | ошибка `service_unavailable` |
+| `lock_timeout` (в том числе ожидание ключа, занятого параллельным запросом); исчерпаны 4 попытки при deadlock; БД недоступна и пакет точно не зафиксирован; `statement_timeout`; нет свободного соединения пула за `DB_POOL_TIMEOUT_MS` | **503** | ошибка `service_unavailable` |
 | Неизвестный исход COMMIT | **500** | ошибка `commit_outcome_unknown`; без автоматического повтора |
 | Прочая ошибка до COMMIT | 500 | ошибка `internal_error` |
 
-Маршрут `POST /bulk_payments`. Тело ошибки: `{"error":{"code":"…","message":"…"}}`, для ошибок полей — `details` с путями (`payments[1].amount`); балансы не раскрываются. `Retry-After` в первой версии не отдаётся. Все пункты контракта закрыты ([`clarification.md`](clarification.md)). Заголовок `Idempotency-Key` необязательный; без него контракт прежний ([`idempotency.md`](idempotency.md), Q‑IDEM‑1…8).
+Маршрут `POST /bulk_payments`; служебные `GET /health/live` и `GET /health/ready` — §11.1. Тело ошибки: `{"error":{"code":"…","message":"…"}}`, для ошибок полей — `details` с путями (`payments[1].amount`); балансы не раскрываются. `Retry-After` в первой версии не отдаётся. Все пункты контракта закрыты ([`clarification.md`](clarification.md)). Заголовок `Idempotency-Key` необязательный; без него контракт прежний ([`idempotency.md`](idempotency.md), Q‑IDEM‑1…8).
 
 ---
 
@@ -161,6 +166,7 @@ FastAPI по умолчанию отвечает 422 на битый JSON, не 
 | `DeadlockRetriesExhausted` (`40P01` × 4) | 503 | `service_unavailable` | исчерпан |
 | `CommitOutcomeUnknown` | 500 | `commit_outcome_unknown` | **нет** |
 | `DatabaseUnavailable` (пакет точно не зафиксирован) | 503 | `service_unavailable` | нет |
+| `PoolExhausted` (нет свободного соединения пула за `DB_POOL_TIMEOUT_MS`) | 503 | `service_unavailable` | нет (транзакция не начиналась) |
 | `StatementTimeout` (`57014`) | 503 ✅ | `service_unavailable` | нет |
 | прочее | 500 | `internal_error` | нет |
 
@@ -230,7 +236,7 @@ for attempt in range(1, MAX_ATTEMPTS + 1):          # MAX_ATTEMPTS = 4
 
 ### 7.2. Пул соединений ✅
 
-На инстанс — `create_engine(..., pool_size=10, max_overflow=5, pool_pre_ping=True)`. Суммарно по инстансам должно оставаться ниже `max_connections` PostgreSQL. Транзакция держит соединение только на время проведения пакета.
+На инстанс — `create_engine(..., pool_size=10, max_overflow=5, pool_timeout=DB_POOL_TIMEOUT_MS (2 с), pool_pre_ping=True, hide_parameters=True)`. Не дождавшись свободного соединения за `pool_timeout`, запрос получает 503 `PoolExhausted`; транзакция при этом не начиналась. `/health/ready` пул не использует и его заполненность не проверяет (§11.1). Суммарно по инстансам должно оставаться ниже `max_connections` PostgreSQL. Транзакция держит соединение только на время проведения пакета.
 
 ### 7.3. Ключ идемпотентности ✅ (BL‑1)
 
@@ -314,17 +320,26 @@ CREATE TABLE idempotency_keys (
 
 ## 9. Конфигурация
 
+Переменные окружения (читает `app/config.py`; неверное значение останавливает запуск):
+
 | Переменная | По умолчанию |
 |---|---|
 | `DATABASE_URL` | `postgresql+psycopg://app:app@db:5432/payments` |
 | `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | 10 / 5 ✅ |
 | `DB_LOCK_TIMEOUT_MS` | 2000 ✅ |
 | `DB_STATEMENT_TIMEOUT_MS` | 5000 ✅ |
-| `DB_MAX_ATTEMPTS` | 4 ✅ (1 + 3 повтора, только при deadlock) |
-| `DB_RETRY_DELAY_MS` | 50–100 ✅ (случайно в диапазоне) |
-| `MAX_PAYMENTS_PER_REQUEST` | 1000 ✅ |
-| `MAX_BODY_BYTES` | 1 048 576 (1 МиБ) ✅ |
-| `MAX_DESCRIPTION_LENGTH` | 1000 ✅ |
+| `DB_MAX_ATTEMPTS` | 4 ✅ (1 + 3 повтора, только при deadlock; допустимо 1–4) |
+| `DB_POOL_TIMEOUT_MS` | 2000 ✅ (ожидание свободного соединения пула, затем 503) |
+| `HEALTH_TIMEOUT_MS` | 2000 ✅ (весь `/health/ready`: подключение + `SELECT 1`; меньше 3 с тайм‑аута healthcheck compose) |
+
+Константы в коде (переменными окружения не настраиваются):
+
+| Константа | Значение |
+|---|---|
+| пауза перед повтором при deadlock (`service.py`) | 50–100 мс ✅ (случайно в диапазоне) |
+| позиций в пакете (`schemas.py`) | 1–1000 ✅ |
+| `MAX_BODY_BYTES` (`body.py`) | 1 048 576 (1 МиБ) ✅ |
+| `MAX_DESCRIPTION_LENGTH` (`schemas.py`) | 1000 ✅ |
 
 ---
 
@@ -336,7 +351,7 @@ CREATE TABLE idempotency_keys (
 | Интеграционный | pytest + `TestClient` + PostgreSQL в Docker; каждый тест в чистой БД с сидом | разделы 1, 2, 4, 5, 6 |
 | Инъекция сбоев | обёртка над соединением / хук в `service.py`, бросающая ошибку на заданном шаге (UPDATE второго получателя, COMMIT, `40P01`) | TC‑120, 127, 128, 151…153 |
 | Конкурентный | pytest + пул потоков с httpx; для TC‑148 тест держит `FOR UPDATE` в параллельной сессии | раздел 7 |
-| Через балансировщик | `docker compose up` (2 инстанса + nginx), параллельные запросы на nginx | TC‑141, TC‑205 |
+| Через балансировщик | `docker compose up` (2 инстанса + nginx), параллельные запросы на nginx | TC‑141, TC‑205, TC‑210…212 |
 | Приёмка | `make sample` — пример со стр. 4 | TC‑200…203 |
 
 Инварианты INV‑1…4 проверяются общими хелперами после каждого теста.
@@ -346,12 +361,33 @@ CREATE TABLE idempotency_keys (
 ## 11. Запуск
 
 ```
-make up        # docker compose up: db, migrate (+seed), app×2, nginx
-make sample    # curl примера со стр. 4 → 201 (пустое тело), балансы из PDF
-make test      # все тесты против PostgreSQL из compose
+make up            # docker compose up: db, migrate (+seed), app×2, nginx; ждёт healthy
+make reset         # демо-данные в состояние из PDF
+make sample        # пример со стр. 4 → 201 (пустое тело), балансы из PDF
+make install       # зависимости для тестов (uv)
+make db-up         # только PostgreSQL для тестов
+make test          # unit, integration, concurrency против PostgreSQL из compose
+make test-compose  # тесты через nginx на поднятой системе (сбрасывают демо-данные)
+make down / clean  # остановить; clean удаляет и том с данными
 ```
 
 ✅ Docker Compose — предпосылка основного сценария (указывается в README в разделе требований).
+
+### 11.1. Проверки здоровья ✅ (T23)
+
+| Путь | Ответ | Смысл |
+|---|---|---|
+| `GET /health/live` | 200 `{"status":"ok"}` | процесс отвечает по HTTP; БД не трогается |
+| `GET /health/ready` | 200 `{"status":"ok","checks":{"database":"ok"}}` / 503 `{"status":"unavailable","checks":{"database":"unavailable"}}` | БД доступна |
+
+- **Что подтверждает ready.** Каждая проверка открывает **своё** короткое соединение (psycopg, вне пула запросов, `application_name = payments-health`) и выполняет `SELECT 1`. 200 значит: новое соединение с PostgreSQL открывается и запрос получает ответ. Проверка **не подтверждает свободные места в основном пуле**: под нагрузкой POST может отвечать 503 `PoolExhausted`, а ready — 200. Версия схемы не проверяется (решение Alex).
+- **Ограничение по времени** — `HEALTH_TIMEOUT_MS`, на всю проверку:
+  - клиентский дедлайн (asyncio) на подключение и запрос — единственный, который прерывает ожидание, когда сервер или сеть молчат (TCP принят, но рукопожатия нет; ответ на запрос не приходит);
+  - `connect_timeout` libpq;
+  - `statement_timeout` на сервере, чтобы брошенная проверка не оставляла работу в PostgreSQL.
+  При срабатывании дедлайна во время запроса соединение сначала **закрывается**, и только потом отменяется задача запроса. Обратный порядок заставил бы psycopg послать cancel request и ждать его до 5 + 5 с, то есть зависнуть именно при молчащей сети (это ловит тест с замораживающим прокси).
+- **`async def`.** Обе проверки работают в event loop, а не в пуле потоков, где выполняется блокирующий POST; занятые потоки их не задерживают.
+- **Лог.** Успешные запросы к `/health/*` в request log не пишутся (иначе строка каждые 2 с от каждого инстанса). Неуспешная проверка пишет строку запроса (503, `database_unavailable`) и строку логгера `app.health` с причиной: `timeout` или имя класса исключения. Текст исключения не пишется: в нём хост, порт, пользователь и база.
 
 ---
 
@@ -359,6 +395,7 @@ make test      # все тесты против PostgreSQL из compose
 
 - Структурированный лог на каждый запрос: HTTP‑код, код причины, uuid плательщика, число платежей, сумма, длительность транзакции, **число попыток**. Тело и `description` целиком не логируются.
 - Поле `idempotency` (BL‑1): `none` — без ключа; `new` — ключ не был зафиксирован раньше, запрос обработан как новый (чем кончился, видно по коду причины); `replayed` — повтор (201 + `Idempotent-Replayed`); `conflict` — 409; `null` — запрос отклонён до разбора тела (415, 400, 413). Сам ключ не логируется.
+- Успешные запросы к `/health/*` не логируются; неуспешная проверка — строка запроса (503, `database_unavailable`) и строка логгера `app.health` с причиной, без параметров подключения (§11.1).
 - Метрики и трассировка — вне объёма.
 
 ---

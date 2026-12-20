@@ -3,6 +3,7 @@
 from fastapi import FastAPI
 from sqlalchemy import Engine
 
+from app import health
 from app.api import router
 from app.config import Settings, load_settings
 from app.db import make_engine
@@ -20,6 +21,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
     app.add_middleware(RequestLogMiddleware)
     configure_logging()
     app.include_router(router)
+    app.include_router(health.router)
     return app
 
 

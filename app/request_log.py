@@ -17,6 +17,10 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 logger = logging.getLogger("app.requests")
 
+# Health checks run every few seconds per instance; a successful one is not logged.
+# A failed one is (status 503, code database_unavailable).
+HEALTH_PATHS = frozenset({"/health/live", "/health/ready"})
+
 
 @dataclass
 class RequestLog:
@@ -75,13 +79,16 @@ class RequestLogMiddleware:
             raise
         finally:
             log.duration_ms = round((time.perf_counter() - started) * 1000, 1)
-            logger.info(json.dumps(asdict(log), ensure_ascii=False))
+            if not (log.path in HEALTH_PATHS and log.status is not None and log.status < 400):
+                logger.info(json.dumps(asdict(log), ensure_ascii=False))
 
 
 def configure_logging() -> None:
-    """Print request lines as they are (one JSON object per line) to stdout, once."""
-    if not logger.handlers:
-        handler = logging.StreamHandler(sys.stdout)
-        handler.setFormatter(logging.Formatter("%(message)s"))
-        logger.addHandler(handler)
-    logger.setLevel(logging.INFO)
+    """Print request and health lines as they are (one JSON object per line) to stdout, once."""
+    for name in ("app.requests", "app.health"):
+        target = logging.getLogger(name)
+        if not target.handlers:
+            handler = logging.StreamHandler(sys.stdout)
+            handler.setFormatter(logging.Formatter("%(message)s"))
+            target.addHandler(handler)
+        target.setLevel(logging.INFO)
