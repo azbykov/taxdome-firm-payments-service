@@ -202,3 +202,91 @@ def test_domain_rejection_is_not_retried(clean_db: Engine, pauses: Pauses):
     with pytest.raises(InsufficientFunds):
         process_batch(clean_db, prepared(L, N, "500.01"))
     assert pauses.delays == []
+
+
+# --- With an Idempotency-Key (I-07, docs/idempotency.md §4.6) ---------------------------
+
+
+def keyed(p, key: str = "K"):
+    from app.idempotency import IdempotencyKey, fingerprint
+
+    return IdempotencyKey(key, fingerprint(p.batch))
+
+
+def key_rows(engine: Engine) -> int:
+    with engine.connect() as conn:
+        return conn.execute(text("SELECT count(*) FROM idempotency_keys")).scalar_one()
+
+
+def test_deadlock_with_key_claims_the_key_again_on_the_retry(
+    clean_db: Engine, monkeypatch: pytest.MonkeyPatch, pauses: Pauses
+):
+    """AT-16: the rollback of attempt 1 frees the key; attempt 2 claims it and applies the batch."""
+    from app.service import BatchStats
+
+    calls: list = []
+    deadlock_on_attempts(monkeypatch, 1, calls)
+    before = snapshot(clean_db)
+    p = prepared(P, L, "1")
+    stats = BatchStats()
+
+    assert process_batch(clean_db, p, stats=stats, idempotency=keyed(p)) == 2
+
+    assert stats.replayed is False
+    assert len(calls) == 2 and len(pauses.delays) == 1
+    assert pauses.checked_out == [0]  # the pause holds no connection, so no key lock either
+    assert_batch_applied(before, snapshot(clean_db), payer_firm_id=1, n_payments=1)
+    assert key_rows(clean_db) == 1
+
+
+def test_key_committed_during_the_pause_makes_the_retry_a_replay(
+    clean_db: Engine, db_url, monkeypatch: pytest.MonkeyPatch
+):
+    """AT-16a: while request 1 waits after a deadlock, request 2 with the same key commits
+    on another instance; attempt 2 of request 1 finds the key and replays."""
+    from app.config import Settings
+    from app.db import make_engine
+    from app.service import BatchStats
+
+    calls: list = []
+    deadlock_on_attempts(monkeypatch, 1, calls)  # only the very first insert_payments fails
+    before = snapshot(clean_db)
+    p = prepared(P, L, "1")
+    second_engine = make_engine(Settings(database_url=db_url.render_as_string(hide_password=False)))
+    second = BatchStats()
+
+    def other_instance_during_pause(n: int) -> None:
+        process_batch(second_engine, p, stats=second, idempotency=keyed(p))
+
+    monkeypatch.setattr(service, "sleep", Pauses(clean_db, during=other_instance_during_pause))
+    first = BatchStats()
+    try:
+        assert process_batch(clean_db, p, stats=first, idempotency=keyed(p)) == 2
+    finally:
+        second_engine.dispose()
+
+    assert (second.attempts, second.replayed) == (1, False)  # applied by instance 2
+    assert first.replayed is True  # instance 1, attempt 2: a replay
+    assert len(calls) == 2  # attempt 2 of request 1 never reached insert_payments
+    assert_batch_applied(before, snapshot(clean_db), payer_firm_id=1, n_payments=1)  # exactly once
+    assert key_rows(clean_db) == 1
+
+
+def test_deadlock_on_every_attempt_with_key_leaves_no_key(
+    client: TestClient, clean_db: Engine, monkeypatch: pytest.MonkeyPatch, pauses: Pauses
+):
+    """503 after 4 attempts; the key is not remembered, so a resend runs the batch."""
+    calls: list = []
+    deadlock_on_attempts(monkeypatch, None, calls)
+    before = snapshot(clean_db)
+
+    resp = client.post("/bulk_payments", json=BODY, headers={"Idempotency-Key": "K"})
+
+    assert resp.status_code == 503 and len(calls) == 4
+    assert_unchanged(before, snapshot(clean_db))
+    assert key_rows(clean_db) == 0
+
+    monkeypatch.undo()
+    resp = client.post("/bulk_payments", json=BODY, headers={"Idempotency-Key": "K"})
+    assert resp.status_code == 201 and "idempotent-replayed" not in resp.headers
+    assert_batch_applied(before, snapshot(clean_db), payer_firm_id=1, n_payments=1)
