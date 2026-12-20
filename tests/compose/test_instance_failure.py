@@ -30,10 +30,16 @@ def test_killing_an_instance_under_load(http, db, restore_app1):
     lock = threading.Lock()
     kill_now = threading.Event()
 
-    def send(data: dict) -> int | str:
+    codes: dict[int, str] = {}  # batch index -> error code of a 503
+
+    def send(item: tuple[int, dict]) -> int | str:
         nonlocal done
+        i, data = item
         try:
-            status = http.post("/bulk_payments", json=data).status_code
+            resp = http.post("/bulk_payments", json=data)
+            status = resp.status_code
+            if status == 503:
+                codes[i] = resp.json()["error"]["code"]
         except httpx.TransportError as exc:
             status = type(exc).__name__
         with lock:
@@ -49,13 +55,18 @@ def test_killing_an_instance_under_load(http, db, restore_app1):
     k = threading.Thread(target=killer)
     k.start()
     with ThreadPoolExecutor(max_workers=40) as pool:
-        outcomes = list(pool.map(send, batches))
+        outcomes = list(pool.map(send, enumerate(batches)))
     k.join()
 
     counts = Counter(outcomes)
     # 502: app1 died after nginx sent the request. 504: the same, but the dying
     # container dropped the connection without a reset, so nginx waited 30 s.
-    assert set(counts) <= {201, 422, 502, 504}, counts
+    # 503: app2 waited longer than lock_timeout for rows still locked by app1's
+    # transactions, which PostgreSQL rolls back only once it notices the dead
+    # connections. Only here, with an instance killed: the load tests without a
+    # failure (TC-141, TC-147) still allow no 503 at all.
+    assert set(counts) <= {201, 422, 502, 503, 504}, counts
+    assert set(codes.values()) <= {"service_unavailable"}, codes
     assert counts[201] > 0
 
     # No partial batch: every batch is in the table with all of its rows, or not at all.
@@ -64,12 +75,14 @@ def test_killing_an_instance_under_load(http, db, restore_app1):
     sizes = {f"tc149-{i}": len(b["payments"]) for i, b in enumerate(batches)}
     for name, n in rows_by_batch.items():
         assert n == sizes[name], name
-    # Every 201 is in the table; a 502/504 may or may not be (the instance died mid-way).
+    # Every 201 is in the table; 422 and 503 are not (nothing was changed); a 502/504
+    # may or may not be (the instance died mid-way). A batch applied twice would
+    # show twice its rows above.
     for i, status in enumerate(outcomes):
         if status == 201:
             assert f"tc149-{i}" in rows_by_batch
-        elif status == 422:
-            assert f"tc149-{i}" not in rows_by_batch
+        elif status in (422, 503):
+            assert f"tc149-{i}" not in rows_by_batch, (i, status)
 
     # Balances moved by exactly what the payments table says (INV-1, INV-2).
     after = balances(db)
