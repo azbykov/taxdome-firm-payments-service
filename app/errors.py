@@ -127,7 +127,7 @@ class CommitOutcomeUnknown(DomainError):
     code = "commit_outcome_unknown"
     message = (
         "The outcome of the commit is unknown: the batch was applied in full or not at all. "
-        "Check the state before retrying."
+        "Resend it with the same Idempotency-Key, or check the state before retrying."
     )
 
 

@@ -102,7 +102,7 @@ def test_payee_overflow(client: TestClient, clean_db: Engine, payee: str):
 
 
 def test_same_body_twice_is_applied_twice(client: TestClient, clean_db: Engine):
-    """TC-163 / TC-203: no idempotency (BL-1); the second request is a new batch."""
+    """TC-163 / TC-203: without an Idempotency-Key the second request is a new batch."""
     assert client.post("/bulk_payments", json=PDF_SAMPLE).status_code == 201
     assert client.post("/bulk_payments", json=PDF_SAMPLE).status_code == 201
     after = snapshot(clean_db)

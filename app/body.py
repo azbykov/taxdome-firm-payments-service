@@ -1,7 +1,8 @@
 """Content-Type check, body reading with a 1 MiB limit, JSON parsing (architecture §5, stages 1-3).
 
 Stages run in a fixed order and the first failing one decides the response:
-415 unsupported_media_type -> 413 payload_too_large -> 400 invalid_json.
+415 unsupported_media_type -> 400 invalid_idempotency_key (stage 1a, only with
+the header) -> 413 payload_too_large -> 400 invalid_json.
 """
 
 import json
@@ -10,6 +11,7 @@ from typing import Any
 from fastapi import Request
 
 from app.errors import InvalidJson, PayloadTooLarge, UnsupportedMediaType
+from app.idempotency import parse_idempotency_key
 
 MAX_BODY_BYTES = 1_048_576  # 1 MiB, inclusive
 
@@ -72,6 +74,11 @@ def parse_json(raw: bytes) -> Any:
 
 
 async def read_json(request: Request) -> Any:
-    """FastAPI dependency: stages 1-3 for the request body."""
+    """FastAPI dependency: stages 1-3 for the request body.
+
+    Stage 1a sits here too, so that an invalid Idempotency-Key is reported
+    before the body is read. The key (or None) is left in request.state.
+    """
     check_content_type(request.headers.get("content-type"))
+    request.state.idempotency_key = parse_idempotency_key(request.headers.getlist("idempotency-key"))
     return parse_json(await read_body(request))
