@@ -109,26 +109,42 @@ Content-Type: application/json
 ```
 
 On success: `201 Created` with an empty body, sent only after COMMIT.
-On failure nothing is changed and the body is
+Errors have the body
 `{"error": {"code": "...", "message": "...", "details": [...]}}`
 (`details` only for field errors, with the path of each field). Balances are
 never shown in errors.
 
+A failed request ends in one of two ways, and the client must tell them apart:
+
+* **Rejected, nothing changed.** Every 4xx, 503 and 500 `internal_error`.
+  Either the database was never touched, or the transaction was rolled back
+  before COMMIT. The same request can be sent again safely.
+* **Outcome unknown, the batch may have been applied.** 500
+  `commit_outcome_unknown`: the connection failed during COMMIT, so the service
+  cannot know whether PostgreSQL committed. The batch is then either applied in
+  full or not at all, never in part. A test covers both sides: COMMIT went
+  through and only the answer was lost, and COMMIT never happened. The same
+  applies when the answer does not come from the service at all: nginx 502 or
+  504 because an instance died mid-request, or a client-side timeout. **Do not
+  resend such a batch blindly**: check the balances or the payments first, since
+  a resend pays twice if the first one went through (there is no idempotency
+  key yet, see "Possible improvements").
+
 The first check that fails decides the answer:
 
-| Status | `code` | When |
-|---|---|---|
-| 415 | `unsupported_media_type` | `Content-Type` is not `application/json`, optionally with `charset=utf-8` (case does not matter) |
-| 413 | `payload_too_large` | the body is over 1 MiB (counted while reading, not from `Content-Length`) |
-| 400 | `invalid_json` | not valid UTF-8 JSON (`NaN`/`Infinity` included) |
-| 422 | `validation_error` | wrong shape, unknown fields, 0 or more than 1000 payments, bad UUID, `description` over 1000 characters or with NUL, bad `amount` format, zero amount |
-| 422 | `amount_out_of_range` | an amount, the batch total or a payee's new balance is over 2 147 483 647 cents |
-| 422 | `self_payment` | the payer is also a payee |
-| 422 | `unknown_firm` | the payer or a payee does not exist |
-| 422 | `insufficient_funds` | the payer's balance does not cover the whole batch |
-| 503 | `service_unavailable` | no free database connection within 2 s (`DB_POOL_TIMEOUT_MS`), lock wait over 2 s, statement over 5 s, deadlock still there after 4 attempts, or the database is unreachable; nothing was committed, retrying is safe |
-| 500 | `commit_outcome_unknown` | the connection failed during COMMIT: the batch may or may not be applied; check before retrying |
-| 500 | `internal_error` | anything else; the traceback goes only to the log |
+| Status | `code` | When | Changed? |
+|---|---|---|---|
+| 415 | `unsupported_media_type` | `Content-Type` is not `application/json`, optionally with `charset=utf-8` (case does not matter) | no |
+| 413 | `payload_too_large` | the body is over 1 MiB (counted while reading, not from `Content-Length`) | no |
+| 400 | `invalid_json` | not valid UTF-8 JSON (`NaN`/`Infinity` included) | no |
+| 422 | `validation_error` | wrong shape, unknown fields, 0 or more than 1000 payments, bad UUID, `description` over 1000 characters or with NUL, bad `amount` format, zero amount | no |
+| 422 | `amount_out_of_range` | an amount, the batch total or a payee's new balance is over 2 147 483 647 cents | no |
+| 422 | `self_payment` | the payer is also a payee | no |
+| 422 | `unknown_firm` | the payer or a payee does not exist | no (rolled back) |
+| 422 | `insufficient_funds` | the payer's balance does not cover the whole batch | no (rolled back) |
+| 503 | `service_unavailable` | no free database connection within 2 s (`DB_POOL_TIMEOUT_MS`), lock wait over 2 s, statement over 5 s, deadlock still there after 4 attempts, or the database is unreachable before COMMIT | no (rolled back or never started) |
+| 500 | `internal_error` | any other error before COMMIT; the traceback goes only to the log | no (rolled back) |
+| 500 | `commit_outcome_unknown` | the connection failed during COMMIT | **unknown**: all or nothing |
 
 `amount` is a string of ASCII digits with up to two decimals: `"300"`, `"5800.5"`,
 `"0.5"` and `"1.50"` are fine; `".5"`, `"5."`, `"007"`, `"1e3"`, `"-5"`, `" 10"`
