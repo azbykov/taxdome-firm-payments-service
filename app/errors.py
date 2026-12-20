@@ -99,6 +99,10 @@ class StatementTimeout(ServiceUnavailable):
     """statement_timeout (57014); not retried."""
 
 
+class PoolExhausted(ServiceUnavailable):
+    """No free pooled connection within pool_timeout; nothing was sent to the database."""
+
+
 class DatabaseUnavailable(ServiceUnavailable):
     """Database unreachable and the batch is known not to be committed."""
 

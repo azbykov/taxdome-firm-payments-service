@@ -11,6 +11,11 @@ DEFAULT_DATABASE_URL = "postgresql+psycopg://app:app@db:5432/payments"
 MIN_DB_MAX_ATTEMPTS = 1
 MAX_DB_MAX_ATTEMPTS = 4
 
+# How long a request waits for a free pooled connection before 503. Short, like
+# lock_timeout: under overload it is better to refuse fast than to queue for 30 s
+# (SQLAlchemy's default) and hold a worker thread meanwhile.
+DEFAULT_DB_POOL_TIMEOUT_MS = 2000
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -20,8 +25,12 @@ class Settings:
     db_lock_timeout_ms: int = 2000
     db_statement_timeout_ms: int = 5000
     db_max_attempts: int = 4
+    db_pool_timeout_ms: int = DEFAULT_DB_POOL_TIMEOUT_MS
 
     def __post_init__(self) -> None:
+        timeout = self.db_pool_timeout_ms
+        if type(timeout) is not int or timeout < 1:
+            raise ValueError(_pool_timeout_message(timeout))
         attempts = self.db_max_attempts
         if type(attempts) is not int or not MIN_DB_MAX_ATTEMPTS <= attempts <= MAX_DB_MAX_ATTEMPTS:
             raise ValueError(_attempts_message(attempts))
@@ -32,6 +41,17 @@ def _attempts_message(value: object) -> str:
         f"DB_MAX_ATTEMPTS must be an integer from {MIN_DB_MAX_ATTEMPTS} "
         f"to {MAX_DB_MAX_ATTEMPTS}, got {value!r}"
     )
+
+
+def _pool_timeout_message(value: object) -> str:
+    return f"DB_POOL_TIMEOUT_MS must be a positive integer (milliseconds), got {value!r}"
+
+
+def _pool_timeout_from_env() -> int:
+    raw = os.environ.get("DB_POOL_TIMEOUT_MS", str(DEFAULT_DB_POOL_TIMEOUT_MS))
+    if not re.fullmatch(r"[0-9]+", raw):
+        raise ValueError(_pool_timeout_message(raw))
+    return int(raw)  # > 0 is checked by Settings
 
 
 def _max_attempts_from_env() -> int:
@@ -51,4 +71,5 @@ def load_settings() -> Settings:
         db_lock_timeout_ms=int(os.environ.get("DB_LOCK_TIMEOUT_MS", "2000")),
         db_statement_timeout_ms=int(os.environ.get("DB_STATEMENT_TIMEOUT_MS", "5000")),
         db_max_attempts=_max_attempts_from_env(),
+        db_pool_timeout_ms=_pool_timeout_from_env(),
     )

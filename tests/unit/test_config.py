@@ -58,3 +58,23 @@ def test_default_is_4(monkeypatch: pytest.MonkeyPatch):
 def test_settings_object_rejects_invalid_values(value):
     with pytest.raises(ValueError, match="DB_MAX_ATTEMPTS"):
         Settings(db_max_attempts=value)
+
+
+# --- DB_POOL_TIMEOUT_MS -------------------------------------------------------------
+
+
+def test_db_pool_timeout_default(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("DB_POOL_TIMEOUT_MS", raising=False)
+    assert load_settings().db_pool_timeout_ms == 2000
+
+
+def test_db_pool_timeout_from_env(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("DB_POOL_TIMEOUT_MS", "500")
+    assert load_settings().db_pool_timeout_ms == 500
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "", "abc", "1.5", " 5", "５"])
+def test_db_pool_timeout_invalid(monkeypatch: pytest.MonkeyPatch, value: str):
+    monkeypatch.setenv("DB_POOL_TIMEOUT_MS", value)
+    with pytest.raises(ValueError, match="DB_POOL_TIMEOUT_MS"):
+        load_settings()

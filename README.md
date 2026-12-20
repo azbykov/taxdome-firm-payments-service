@@ -126,7 +126,7 @@ The first check that fails decides the answer:
 | 422 | `self_payment` | the payer is also a payee |
 | 422 | `unknown_firm` | the payer or a payee does not exist |
 | 422 | `insufficient_funds` | the payer's balance does not cover the whole batch |
-| 503 | `service_unavailable` | lock wait over 2 s, statement over 5 s, deadlock still there after 4 attempts, or the database is unreachable; nothing was committed, retrying is safe |
+| 503 | `service_unavailable` | no free database connection within 2 s (`DB_POOL_TIMEOUT_MS`), lock wait over 2 s, statement over 5 s, deadlock still there after 4 attempts, or the database is unreachable; nothing was committed, retrying is safe |
 | 500 | `commit_outcome_unknown` | the connection failed during COMMIT: the batch may or may not be applied; check before retrying |
 | 500 | `internal_error` | anything else; the traceback goes only to the log |
 

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 from sqlalchemy import Connection, Engine, insert, select, text, update
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from app.db import DEADLOCK_DETECTED, classify, sqlstate
 from app.errors import (
@@ -21,6 +22,7 @@ from app.errors import (
     CommitOutcomeUnknown,
     DeadlockRetriesExhausted,
     InsufficientFunds,
+    PoolExhausted,
     SelfPayment,
     UnknownFirm,
 )
@@ -103,7 +105,7 @@ def process_batch(
     the balances afresh. At most `max_attempts` attempts (1 + 3 retries), then
     DeadlockRetriesExhausted (503). Everything else is raised at once:
     UnknownFirm / InsufficientFunds / AmountOutOfRange (422), LockTimeout /
-    StatementTimeout / DatabaseUnavailable (503), CommitOutcomeUnknown (500),
+    StatementTimeout / DatabaseUnavailable / PoolExhausted (503), CommitOutcomeUnknown (500),
     or the original error (500).
     """
     stats = stats if stats is not None else BatchStats()
@@ -113,6 +115,9 @@ def process_batch(
         try:
             _attempt(engine, prepared, lock_timeout_ms, statement_timeout_ms)
             return attempt
+        except PoolTimeout as exc:
+            # No connection within pool_timeout: no transaction was started.
+            raise PoolExhausted() from exc
         except DBAPIError as exc:
             error = exc
         finally:

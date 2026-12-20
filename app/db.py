@@ -30,6 +30,8 @@ def make_engine(settings: Settings) -> Engine:
         settings.database_url,
         pool_size=settings.db_pool_size,
         max_overflow=settings.db_max_overflow,
+        # Waiting longer raises sqlalchemy.exc.TimeoutError -> PoolExhausted (503).
+        pool_timeout=settings.db_pool_timeout_ms / 1000,
         pool_pre_ping=True,
         # Database errors are logged with their traceback; keep bound values
         # (descriptions, uuids, amounts) out of their messages.
