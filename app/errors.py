@@ -51,6 +51,15 @@ class InvalidJson(DomainError):
     message = "Request body is not valid JSON."
 
 
+class InvalidIdempotencyKey(DomainError):
+    http_status = 400
+    code = "invalid_idempotency_key"
+    message = (
+        "Idempotency-Key must be sent once and have 1-255 characters "
+        "from A-Z a-z 0-9 - _ . : ~ + / =."
+    )
+
+
 class ValidationFailed(DomainError):
     http_status = 422
     code = "validation_error"

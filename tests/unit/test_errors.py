@@ -32,6 +32,7 @@ EXPECTED = [
     (errors.UnsupportedMediaType, 415, "unsupported_media_type"),
     (errors.PayloadTooLarge, 413, "payload_too_large"),
     (errors.InvalidJson, 400, "invalid_json"),
+    (errors.InvalidIdempotencyKey, 400, "invalid_idempotency_key"),
     (errors.ValidationFailed, 422, "validation_error"),
     (errors.SelfPayment, 422, "self_payment"),
     (errors.AmountOutOfRange, 422, "amount_out_of_range"),
