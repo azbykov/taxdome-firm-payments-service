@@ -1,7 +1,7 @@
 # Idempotency-Key для `POST /bulk_payments`
 
 > Спецификация и план BL‑1 (необязательный заголовок `Idempotency-Key`). Решения Alex от 2026-12-20 — раздел 7 и [`clarification.md`](clarification.md#f-idempotency) (Q‑IDEM‑1…8).
-> Сверено с кодом на `2ebbb38`. Связанные документы: [`Spec.md`](Spec.md) FR‑10, FR‑11; [`architecture.md`](architecture.md) §4–§8; [`test-cases.md`](test-cases.md) §8.
+> Сверено с кодом на `2ebbb38`; ключи по плательщику (миграция `0003`, §3.1) внесены 2026‑12‑21. Связанные документы: [`Spec.md`](Spec.md) FR‑10, FR‑11; [`architecture.md`](architecture.md) §4–§8; [`test-cases.md`](test-cases.md) §8.
 > Идентификаторы: R1–R11 — правила сравнения запросов (§2.2), AT‑n — приёмочные тесты (§5), TX‑n — тесты выхода без COMMIT (§3.6), I‑nn — шаги плана (§6).
 
 ---

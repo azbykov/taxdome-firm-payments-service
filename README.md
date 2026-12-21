@@ -189,6 +189,9 @@ Both are `GET`, reachable through nginx on 8080, and answered with
   writes the request line (503, `database_unavailable`) and a line from the
   `app.health` logger with the kind of failure (`timeout` or an error class
   such as `OperationalError`), never the host, port, user or database name.
+
+### Errors
+
 Errors have the body
 `{"error": {"code": "...", "message": "...", "details": [...]}}`
 (`details` only for field errors, with the path of each field). Balances are
@@ -218,7 +221,7 @@ The first check that fails decides the answer:
 | 415 | `unsupported_media_type` | `Content-Type` is not `application/json`, optionally with `charset=utf-8` (case does not matter) | no |
 | 400 | `invalid_idempotency_key` | `Idempotency-Key` is sent but empty, longer than 255 characters, has other characters than `A-Z a-z 0-9 - _ . : ~ + / =`, or is sent twice | no |
 | 413 | `payload_too_large` | the body is over 1 MiB (counted while reading, not from `Content-Length`) | no |
-| 400 | `invalid_json` | not valid UTF-8 JSON (`NaN`/`Infinity` included) | no |
+| 400 | `invalid_json` | not valid UTF-8 JSON (`NaN`/`Infinity` included), or nested deeper than the parser allows | no |
 | 422 | `validation_error` | wrong shape, unknown fields, 0 or more than 1000 payments, bad UUID, `description` over 1000 characters or with NUL, bad `amount` format, zero amount | no |
 | 422 | `amount_out_of_range` | an amount, the batch total or a payee's new balance is over 2 147 483 647 cents | no |
 | 422 | `self_payment` | the payer is also a payee | no |
@@ -394,7 +397,12 @@ Decisions made where the task leaves room (all of them are in
   give 503 without a retry. Any error during COMMIT is reported as an unknown
   outcome.
 * **Firms.** Any firm may pay and receive; there is no firm status.
-* **Endpoints.** Only `POST /bulk_payments`; no read endpoints.
+* **Endpoints.** `POST /bulk_payments`, plus `GET /health/live` and
+  `GET /health/ready` for the compose healthchecks. No endpoints to read
+  balances or payments.
+* **Beyond the task.** Not asked for in the PDF, added as improvements: the
+  optional `Idempotency-Key`, the health checks, the per-request JSON log and
+  CI.
 * **Running.** Docker Compose is required. `migrate` runs Alembic and the seed
   once before the instances start. The seed adds missing demo firms and never
   overwrites data; `make reset` is the explicit way back to the task's state.
@@ -437,6 +445,13 @@ Decisions made where the task leaves room (all of them are in
   test was a 50 ms pause. It is replaced by a barrier: the first transaction
   stops after its key INSERT and is released only when `pg_stat_activity`
   shows the second one waiting on it. The double-spend test works the same way.
+* **Keys were global at first.** A key used by one payer gave another payer a
+  409, so keys became per payer. Migration `0003` changes the primary key to
+  `(payer_firm_id, key)` and deletes the keys stored before it: they cannot be
+  given a payer, since only a hash of the batch is kept. That is acceptable here
+  because the database holds demo data only. On a live system a resend with an
+  old key would then apply its batch again, so the old keys would have to be
+  kept and checked until they expire.
 * **Load tests that failed for the wrong reason.** With hundreds of parallel
   requests and 15 pooled connections per instance, a request on a busy machine
   could wait more than the 2 s pool timeout and get 503. The load and lock-order

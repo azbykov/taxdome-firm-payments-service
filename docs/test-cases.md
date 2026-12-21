@@ -93,6 +93,7 @@
 | TC‑061 | JSON с комментариями, как в примере на стр. 3 | ✅ 400 `invalid_json` — «real requests carry no comments» |
 | TC‑062 | Тело — валидный JSON, но массив / строка / число / null вместо объекта | ✅ 422 `validation_error` |
 | TC‑063 | Пустое тело | ✅ 400 `invalid_json` |
+| TC‑063a | JSON вложен глубже предела парсера (`[` × 200 000, меньше 1 MiB) | ✅ 400 `invalid_json`, не 500 |
 | TC‑064 | Нет `payer_firm_uuid` | ✅ 422 `validation_error` |
 | TC‑065 | `payer_firm_uuid` не строка (число, null) | ✅ 422 `validation_error` |
 | TC‑066 | `payer_firm_uuid` не UUID (`"abc"`, `"123"`), без дефисов (32 hex), в `{}`, с префиксом `urn:uuid:` | ✅ 422 `validation_error` (Q‑VAL‑6) |
@@ -219,19 +220,19 @@
 | TC‑205 | ✅ Docker Compose (предпосылка): PostgreSQL + 2 инстанса + Nginx; прогон TC‑141 через Nginx, запросы попали на оба инстанса | «multiple load-balanced instances» (стр. 2) |
 | TC‑206 | Язык — Ruby, Python или Go; библиотеки распространённые | стр. 2 |
 | TC‑207 | В репозитории есть история коммитов (не один сквош) | стр. 5 |
+| TC‑208 | Приложены сырые логи AI, перечислены инструменты и их роль | стр. 2, 5 |
+| TC‑209 | README содержит: решение/подход, проблемы, допущения, улучшения, запуск и проверку | стр. 5 |
+| TC‑210 | В конце README — ответы на два вопроса (время, «гордость») | стр. 5 |
 
 ## 11. Проверки здоровья (T23)
 
 | ID | Сценарий | Ожидание |
 |---|---|---|
-| TC‑208 | `GET /health/live` при недоступной БД | 200 `{"status":"ok"}` |
-| TC‑208a | `GET /health/ready` при доступной БД | 200, `checks.database = ok`, `Cache-Control: no-store`; соединение проверки закрыто |
-| TC‑208b | `GET /health/ready`, когда единственное соединение основного пула занято | 200 без ожидания пула: проверка подтверждает доступность БД, а не свободные места в пуле |
-| TC‑209 | БД недоступна: соединение отклонено / сервер принял TCP и молчит / запрос завис на сервере / сеть замолчала после логина | 503 `checks.database = unavailable` во всех случаях, не дольше `HEALTH_TIMEOUT_MS` + запас |
-| TC‑209a | Лог | успешные `/health/*` не пишутся; неуспешная проверка — строка 503 `database_unavailable` и `health_check_failed` с причиной, без хоста, порта, пользователя, базы и пароля |
-| TC‑210 | Compose: healthcheck `app1`/`app2` | вызывает `/health/ready`; оба healthy; успешные проверки не попадают в логи |
-| TC‑211 | Compose: `docker compose stop db` | оба инстанса unhealthy; через nginx ready 503, live 200, POST 503 `service_unavailable` (не 502) |
-| TC‑212 | Compose: `docker compose start db` после TC‑211 | оба снова healthy, ready 200, POST 201 |
-| TC‑208 | Приложены сырые логи AI, перечислены инструменты и их роль | стр. 2, 5 |
-| TC‑209 | README содержит: решение/подход, проблемы, допущения, улучшения, запуск и проверку | стр. 5 |
-| TC‑210 | В конце README — ответы на два вопроса (время, «гордость») | стр. 5 |
+| TC‑220 | `GET /health/live` при недоступной БД | 200 `{"status":"ok"}` |
+| TC‑220a | `GET /health/ready` при доступной БД | 200, `checks.database = ok`, `Cache-Control: no-store`; соединение проверки закрыто |
+| TC‑220b | `GET /health/ready`, когда единственное соединение основного пула занято | 200 без ожидания пула: проверка подтверждает доступность БД, а не свободные места в пуле |
+| TC‑221 | БД недоступна: соединение отклонено / сервер принял TCP и молчит / запрос завис на сервере / сеть замолчала после логина | 503 `checks.database = unavailable` во всех случаях, не дольше `HEALTH_TIMEOUT_MS` + запас |
+| TC‑221a | Лог | успешные `/health/*` не пишутся; неуспешная проверка — строка 503 `database_unavailable` и `health_check_failed` с причиной, без хоста, порта, пользователя, базы и пароля |
+| TC‑222 | Compose: healthcheck `app1`/`app2` | вызывает `/health/ready`; оба healthy; успешные проверки не попадают в логи |
+| TC‑223 | Compose: `docker compose stop db` | оба инстанса unhealthy; через nginx ready 503, live 200, POST 503 `service_unavailable` (не 502) |
+| TC‑224 | Compose: `docker compose start db` после TC‑223 | оба снова healthy, ready 200, POST 201 |
