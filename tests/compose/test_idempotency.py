@@ -14,7 +14,16 @@ from concurrent.futures import ThreadPoolExecutor
 import httpx
 
 from tests.compose.conftest import ROOT, compose
-from tests.compose.helpers import L, P, UUID_BY_ID, balances, body, now, requests_per_instance
+from tests.compose.helpers import (
+    L,
+    P,
+    UUID_BY_ID,
+    assert_both_instances_served,
+    balances,
+    body,
+    now,
+    request_lines,
+)
 
 SAMPLE = json.loads((ROOT / "examples/sample_request.json").read_text())
 AFTER_SAMPLE = {1: 3_674_875, 2: 170_075, 3: 1_405_050}
@@ -29,17 +38,31 @@ def post(http: httpx.Client, data: dict, key: str) -> httpx.Response:
     return http.post("/bulk_payments", json=data, headers={"Idempotency-Key": key})
 
 
-def test_replay_is_served_by_the_other_instance(http, db):
-    """Round robin sends the repeat to the other instance; it finds the key in the shared database."""
+RESENDS = 9
+
+
+def test_replay_is_served_by_either_instance(http, db):
+    """The first request applies the batch; every resend, on whichever instance, replays it.
+
+    Both instances get traffic, so at least one replay comes from the instance
+    that did not apply the batch: it finds the key in the shared database. Each
+    replay gives the first answer again (201, empty body) and changes nothing.
+    """
     since = now()
     first = post(http, SAMPLE, "compose-1")
-    second = post(http, SAMPLE, "compose-1")
-
     assert (first.status_code, first.content, first.headers.get(REPLAYED)) == (201, b"", None)
-    assert (second.status_code, second.content, second.headers.get(REPLAYED)) == (201, b"", "true")
-    assert requests_per_instance(since) == {"app1": 1, "app2": 1}
-    assert balances(db) == AFTER_SAMPLE
-    assert (count(db, "payments"), count(db, "idempotency_keys")) == (3, 1)
+    applied = (balances(db), count(db, "payments"), count(db, "idempotency_keys"))
+    assert applied == (AFTER_SAMPLE, 3, 1)
+
+    for _ in range(RESENDS):
+        replay = post(http, SAMPLE, "compose-1")
+        assert (replay.status_code, replay.content) == (first.status_code, first.content)
+        assert replay.headers.get(REPLAYED) == "true"
+        assert (balances(db), count(db, "payments"), count(db, "idempotency_keys")) == applied
+
+    assert_both_instances_served(since, total=1 + RESENDS)
+    outcomes = [line["idempotency"] for lines in request_lines(since).values() for line in lines]
+    assert sorted(outcomes) == ["new"] + ["replayed"] * RESENDS
 
 
 def test_conflict_and_invalid_key_through_nginx(http, db):
@@ -75,8 +98,7 @@ def test_twenty_parallel_requests_with_one_key(http, db):
     assert set(outcomes) <= {(201, None), (201, "true"), (503, None)}, outcomes
     assert balances(db) == AFTER_SAMPLE
     assert (count(db, "payments"), count(db, "idempotency_keys")) == (3, 1)
-    per_instance = requests_per_instance(since)
-    assert sum(per_instance.values()) == 20 and min(per_instance.values()) > 0
+    assert_both_instances_served(since, total=20)
 
 
 def run_sample(key: str | None = None) -> subprocess.CompletedProcess:

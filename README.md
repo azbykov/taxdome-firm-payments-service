@@ -294,6 +294,9 @@ The full design, with the SQL and every failure case, is in
   the payer's row. A second transaction for the same payer waits for the first
   one to finish and then reads the new balance. Two parallel L→N "300" requests
   with 500 dollars on L give one 201 and one 422 (`tests/concurrency/test_double_spend.py`).
+  The test holds the first transaction after its check and releases it only
+  when PostgreSQL reports the second one blocked by it (`pg_blocking_pids`);
+  without `FOR UPDATE` nothing is blocked and the test fails.
 * **No deadlocks by design.** Every transaction takes all its row locks in one
   statement, in ascending `id` order. A transaction waits for its first missing
   row while holding nothing that the other needs, so a cycle cannot form.
@@ -433,7 +436,19 @@ Decisions made where the task leaves room (all of them are in
 * **Testing a race without sleeps.** The first idea for the two-requests-one-key
   test was a 50 ms pause. It is replaced by a barrier: the first transaction
   stops after its key INSERT and is released only when `pg_stat_activity`
-  shows the second one waiting on it.
+  shows the second one waiting on it. The double-spend test works the same way.
+* **Load tests that failed for the wrong reason.** With hundreds of parallel
+  requests and 15 pooled connections per instance, a request on a busy machine
+  could wait more than the 2 s pool timeout and get 503. The load and lock-order
+  tests now run at most as many requests per instance as its pool holds (they
+  still catch an inconsistent lock order); running out of pooled connections has
+  its own test (503, nothing written). Through nginx, TC-141 keeps 20 requests in
+  flight. Under heavy CPU load a queue of transactions on one row could still
+  wait longer than the 2 s `lock_timeout` (503 `LockTimeout`, caught once in 17
+  loaded runs); the contention tests therefore use a 10 s lock timeout, and the
+  2 s timeout keeps its own test (TC-148). A failed contention test names the
+  exception behind each 503. Compose tests check that both instances got traffic, not an exact 5/5
+  split.
 
 ## Possible improvements
 

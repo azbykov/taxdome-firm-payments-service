@@ -34,5 +34,31 @@ def requests_per_instance(since: str) -> dict[str, int]:
     return counts
 
 
+def request_lines(since: str) -> dict[str, list[dict]]:
+    """POST /bulk_payments log lines of each instance since the given time."""
+    lines = {}
+    for service in ("app1", "app2"):
+        out = subprocess.run(
+            ["docker", "compose", "logs", "--no-log-prefix", "--since", since, service],
+            cwd=ROOT, check=True, capture_output=True, text=True,
+        ).stdout
+        parsed = [json.loads(s) for s in out.splitlines() if s.startswith("{")]
+        lines[service] = [line for line in parsed if line.get("path") == "/bulk_payments"]
+    return lines
+
+
+def assert_both_instances_served(since: str, total: int) -> dict[str, int]:
+    """Every request reached an instance, and each instance got some of them.
+
+    Not an exact split: nginx's round robin is shared by its workers, but an
+    instance briefly marked failed, keepalive reuse or a slow worker can shift a
+    request or two, so 5/5 or 1/1 is not a property of the service.
+    """
+    counts = requests_per_instance(since)
+    assert sum(counts.values()) == total, counts
+    assert min(counts.values()) > 0, counts
+    return counts
+
+
 def balances(db) -> dict[int, int]:
     return dict(db.execute("SELECT id, balance_cents FROM firms ORDER BY id").fetchall())

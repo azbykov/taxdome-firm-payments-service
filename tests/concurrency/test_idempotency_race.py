@@ -193,11 +193,11 @@ def test_one_payer_many_keys_in_parallel_no_deadlock(clean_db: Engine, second_en
     row (a foreign key check would take FOR KEY SHARE, and two such holders then
     deadlock on their FOR UPDATE).
     """
-    from tests.concurrency.helpers import run_together
+    from tests.concurrency.helpers import CONTENTION_TIMEOUTS, run_within_pools
 
     engines = [clean_db, second_engine] * 20
-    tasks = [lambda e=e, i=i: submit(e, one(P, L if i % 2 else N, "1"), f"K{i}") for i, e in enumerate(engines)]
-    outcomes = run_together(tasks)
+    tasks = [(e, lambda e=e, i=i: submit(e, one(P, L if i % 2 else N, "1"), f"K{i}", **CONTENTION_TIMEOUTS)) for i, e in enumerate(engines)]
+    outcomes = run_within_pools(tasks)  # within the pools: a 503 here can only mean a deadlock
 
     assert {o.code for o in outcomes} == {"201"}
     assert {o.attempts for o in outcomes} == {1}
