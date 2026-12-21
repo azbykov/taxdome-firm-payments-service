@@ -69,7 +69,9 @@ def parse_json(raw: bytes) -> Any:
     try:
         # Decode explicitly: json.loads(bytes) would also guess UTF-16/32.
         return json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
-    except ValueError as exc:  # JSONDecodeError and UnicodeDecodeError are ValueErrors
+    except (ValueError, RecursionError) as exc:
+        # JSONDecodeError and UnicodeDecodeError are ValueErrors. RecursionError:
+        # nesting deeper than the parser's limit, which fits in far less than 1 MiB.
         raise InvalidJson() from exc
 
 

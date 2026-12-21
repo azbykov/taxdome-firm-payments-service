@@ -198,10 +198,14 @@ def test_oversized_body_is_not_read_whole():
         b"\xff\xfe{}",  # not UTF-8
         '{"a": "é"}'.encode("utf-16"),
         b"\xef\xbb\xbf{}",  # UTF-8 BOM
+        # Nested deeper than the parser's recursion limit, well under 1 MiB:
+        # json.loads raises RecursionError, not ValueError.
+        b"[" * 200_000 + b"]" * 200_000,
+        b'{"a":' * 100_000 + b"1" + b"}" * 100_000,
     ],
 )
 def test_invalid_json_is_400(body):
-    """TC-060, TC-061, TC-063, TC-090."""
+    """TC-060, TC-061, TC-063, TC-063a, TC-090."""
     assert_error(post(body, JSON), 400, "invalid_json")
 
 
