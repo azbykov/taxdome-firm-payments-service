@@ -1,0 +1,52 @@
+direction: down
+
+vars: {
+  d2-config: {
+    layout-engine: elk
+    theme: 4
+    dark-theme: 200
+    pad: 24
+  }
+}
+
+validate: {
+  label: "1 · Validate before DB\nJSON · UUIDs · exact cents · batch limits"
+  style.fill: "#DBEAFE"
+  style.stroke: "#2563EB"
+}
+
+key: {
+  label: "2 · Claim optional key\nunique index serializes retries\ncommitted key → 201 replay or 409"
+  style.fill: "#EDE9FE"
+  style.stroke: "#7C3AED"
+}
+
+lock: {
+  label: "3 · Lock every firm row\nascending ID · FOR UPDATE"
+  style.fill: "#DCFCE7"
+  style.stroke: "#16A34A"
+}
+
+check: {
+  label: "4 · Check locked balances\nenough funds · no overflow · all firms exist"
+  style.fill: "#DCFCE7"
+  style.stroke: "#16A34A"
+}
+
+write: {
+  label: "5 · Write in the same transaction\none row per payment · debit · credits"
+  style.fill: "#DCFCE7"
+  style.stroke: "#16A34A"
+}
+
+commit: {
+  label: "6 · COMMIT atomically\nkey + payments + balances → 201"
+  style.fill: "#BBF7D0"
+  style.stroke: "#15803D"
+}
+
+validate -> key
+key -> lock: "new batch"
+lock -> check
+check -> write
+write -> commit

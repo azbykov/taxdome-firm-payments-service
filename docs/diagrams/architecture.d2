@@ -1,0 +1,47 @@
+direction: right
+
+vars: {
+  d2-config: {
+    layout-engine: elk
+    theme: 4
+    dark-theme: 200
+    pad: 24
+  }
+}
+
+client: {
+  label: "Client\nPOST /bulk_payments\noptional Idempotency-Key"
+  style.fill: "#F8FAFC"
+  style.stroke: "#334155"
+}
+
+nginx: {
+  label: "nginx\nround-robin routing\nno automatic POST replay"
+  style.fill: "#E0F2FE"
+  style.stroke: "#0284C7"
+}
+
+app1: {
+  label: "FastAPI · app1\nvalidate · prepare · transact"
+  style.fill: "#DBEAFE"
+  style.stroke: "#2563EB"
+}
+
+app2: {
+  label: "FastAPI · app2\nidentical stateless instance"
+  style.fill: "#DBEAFE"
+  style.stroke: "#2563EB"
+}
+
+postgres: {
+  label: "PostgreSQL\nfirms · payments · idempotency_keys\nshared locks and atomic COMMIT"
+  shape: cylinder
+  style.fill: "#DCFCE7"
+  style.stroke: "#16A34A"
+}
+
+client -> nginx
+nginx -> app1
+nginx -> app2
+app1 -> postgres
+app2 -> postgres

@@ -113,15 +113,12 @@ push to the same branch cancels the run still in progress.
 
 ### At a glance
 
-```
-                           +--------+
-                      +--->|  app1  |----+
-+--------+    +-------+-+  +--------+    |    +------------+
-| Client |--->|  nginx  |                +--->| PostgreSQL |
-+--------+    |  round  |  +--------+    |    +------------+
-              |  robin  |->|  app2  |----+
-              +---------+  +--------+
-```
+![Client requests pass through nginx to two FastAPI instances, which share one PostgreSQL database](docs/diagrams/architecture.png)
+
+The diagram is generated from the [editable D2 source](docs/diagrams/architecture.d2).
+The instances keep no payment state in memory; PostgreSQL provides the shared
+locks and atomic commit. See the [transaction flow diagram](docs/diagrams/README.md)
+for the steps within one request.
 
 How one batch is applied, on whichever instance gets it:
 
